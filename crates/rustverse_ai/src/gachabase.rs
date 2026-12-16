@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::diff::{Change, changes};
 
 mod timeline;
-pub(crate) use timeline::{Timeline, TimelineQuery};
+pub(crate) use timeline::{Timeline, TimelineQuery, version_parts};
 
 pub(crate) struct Snapshots {
     pub prev: Value,

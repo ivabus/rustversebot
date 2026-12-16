@@ -68,11 +68,13 @@ impl Sender {
     }
 
     pub fn remove(&self, id: uuid::Uuid) {
-        self.queue
-            .entries
-            .lock()
-            .unwrap()
-            .retain(|entry| entry.id != Some(id));
+        self.queue.entries.lock().unwrap().retain(|entry| {
+            if entry.id == Some(id) {
+                entry.wait.record("outcome", "cancelled");
+                return false;
+            }
+            true
+        });
     }
 }
 
@@ -85,7 +87,7 @@ impl Permit<'_> {
             return;
         }
         entries.push_back(Entry {
-            wait: tracing::info_span!(target: "rustverse::bot", "ai.queue.wait", outcome = "cancelled"),
+            wait: tracing::info_span!(target: "rustverse::bot", "ai.queue.wait", outcome = tracing::field::Empty),
             id: cancellation.map(|(id, _)| id),
             job: job.in_current_span(),
             _slot: self.slot,
@@ -115,7 +117,9 @@ impl Receiver {
 impl Drop for Receiver {
     fn drop(&mut self) {
         self.queue.slots.close();
-        self.queue.entries.lock().unwrap().clear();
+        for entry in self.queue.entries.lock().unwrap().drain(..) {
+            entry.wait.record("outcome", "cancelled");
+        }
     }
 }
 
@@ -143,6 +147,37 @@ pub(crate) async fn run(mut queue: Receiver, mut shutdown: watch::Receiver<bool>
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn queue_wait_records_one_outcome_on_start_stop_and_shutdown() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .with_writer(file.reopen().unwrap())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (queue, rx) = channel();
+        let id = uuid::Uuid::new_v4();
+        let (abort, _) = AbortHandle::new_pair();
+        for cancellation in [None, Some((id, abort)), None] {
+            queue
+                .try_reserve()
+                .unwrap()
+                .send(cancellation, Box::pin(async { Ok(()) }));
+        }
+        rx.try_recv().unwrap().await.unwrap();
+        queue.remove(id);
+        drop(rx);
+
+        let traces = std::fs::read_to_string(file.path()).unwrap();
+        let mut waits = traces.lines().filter(|line| line.contains("ai.queue.wait"));
+        for expected in ["started", "cancelled", "cancelled"] {
+            let line = waits.next().unwrap();
+            assert_eq!(line.matches("outcome").count(), 1, "{line}");
+            assert!(line.contains(expected), "{line}");
+        }
+        assert!(waits.next().is_none());
+    }
 
     #[tokio::test]
     async fn worker_resumes_the_span_of_the_command_that_submitted_the_job() {

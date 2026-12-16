@@ -39,6 +39,25 @@ impl Build {
     }
 }
 
+pub(crate) fn version_parts(version: Option<&str>) -> Result<Vec<&str>> {
+    let mut parts: Vec<_> = version.map(|s| s.split('.').collect()).unwrap_or_default();
+    if parts.last().is_some_and(|p| p.eq_ignore_ascii_case("x")) {
+        ensure!(
+            (2..=3).contains(&parts.len()),
+            "Expected a version such as 1.x or 1.4.x"
+        );
+        parts.pop();
+    }
+    ensure!(
+        parts.len() <= 3
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+        "Expected a version such as 1.x, 1.4 or 1.4.0"
+    );
+    Ok(parts)
+}
+
 pub(crate) struct Timeline(Vec<Build>);
 
 impl Timeline {
@@ -112,25 +131,7 @@ impl Timeline {
     pub fn page(&self, query: TimelineQuery) -> Result<Value> {
         const PAGE_SIZE: usize = 24;
         let branch = Branch::parse(&query.branch)?;
-        let mut parts: Vec<_> = query
-            .version
-            .as_deref()
-            .map(|s| s.split('.').collect())
-            .unwrap_or_default();
-        if parts.last().is_some_and(|p| p.eq_ignore_ascii_case("x")) {
-            ensure!(
-                (2..=3).contains(&parts.len()),
-                "Expected a version such as 1.x or 1.4.x"
-            );
-            parts.pop();
-        }
-        ensure!(
-            parts.len() <= 3
-                && parts
-                    .iter()
-                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
-            "Expected a version such as 1.x, 1.4 or 1.4.0"
-        );
+        let parts = version_parts(query.version.as_deref())?;
         let matching = self.0.iter().rev().filter(|b| {
             b.branch == branch.name()
                 && b.version

@@ -410,7 +410,8 @@ impl HttpClientExt for Fixture {
 impl Fixture {
     fn frames(&self, body: &Value) -> String {
         let tools = body["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
+        assert!(tools.iter().any(|t| t["name"] == "list_nanoka_versions"));
         assert!(!body["tools"].to_string().contains("@changes"));
         assert!(tools.iter().any(|t| t["name"] == "list_revision_timeline"));
         let n = self.turns.fetch_add(1, Ordering::Relaxed) + 1;
@@ -517,6 +518,48 @@ impl Fixture {
             .map(|v| format!("data: {v}\n\n"))
             .collect()
     }
+}
+
+#[tokio::test]
+async fn nanoka_versions_find_readable_builds_without_changing_pins() {
+    let mut kit = KitTools::for_question(Client::new(), "beta_3.4.5_20713015");
+    kit.seasons = Some(SeasonTools::fixture());
+    let tool = "list_nanoka_versions";
+    let all = kit
+        .call(tool, json!({"version":null,"offset":null}))
+        .await
+        .unwrap();
+    assert_eq!(all["total"], 4);
+    assert_eq!(all["live"], "1.0");
+    assert_eq!(all["latest"], "1.0.0+2");
+    let page = kit
+        .call(tool, json!({"version":"3.4","offset":0}))
+        .await
+        .unwrap();
+    assert_eq!(
+        page["entries"],
+        json!([{"version":"3.4.5+20713015"},{"version":"3.4.12+20749856"}])
+    );
+    assert!(page["next_offset"].is_null());
+    assert!(kit.pinned_season_version.is_none());
+    let result = kit
+        .call(
+            "get_endgame_season",
+            json!({
+                "version":page["entries"][1]["version"],"mode":"shiyu_defense",
+                "season":"62053","selector":"/zones/0/zone/monster_level"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["value"], 70);
+    assert_eq!(kit.pinned.as_deref(), Some("beta_3.4.5_20713015"));
+    assert_eq!(
+        kit.call(tool, json!({"version":"3.4.1"})).await.unwrap()["total"],
+        0
+    );
+    assert!(kit.call(tool, json!({"version":"3..4"})).await.is_err());
+    assert!(kit.call(tool, json!({"offset":5})).await.is_err());
 }
 
 #[tokio::test]

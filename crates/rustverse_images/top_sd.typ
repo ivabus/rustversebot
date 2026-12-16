@@ -15,8 +15,8 @@
   rect(stroke: white, width: 100%, inset: 10pt, radius: 10pt)[
     #(n + 1). #player.nickname
     #place(right + horizon)[#player.score]
-    #place(center + horizon, dx: 48pt)[rating-#player.rating]
-
-
+    #place(center + horizon, dx: 48pt)[
+      #if player.rating == "" [—] else [rating-#player.rating]
+    ]
   ]
 }

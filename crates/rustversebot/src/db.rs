@@ -913,19 +913,6 @@ impl Db {
         )
         .await
     }
-    #[tracing::instrument(
-        target = "rustverse::bot",
-        name = "db.get_nickname_for_uid",
-        skip_all,
-        err
-    )]
-    pub async fn get_nickname_for_uid(&self, uid: &str) -> anyhow::Result<Option<String>> {
-        self.optional_string(
-            "SELECT nickname FROM users WHERE uid=?1 AND nickname IS NOT NULL LIMIT 1",
-            params![uid],
-        )
-        .await
-    }
     #[tracing::instrument(target = "rustverse::bot", name = "db.get_user", skip_all, err)]
     pub async fn get_user(&self, chat_id: i64, uid: &str) -> anyhow::Result<Option<UserRow>> {
         Ok(self.users("SELECT chat_id,telegram_user_id,uid,nickname FROM users WHERE chat_id=?1 AND uid=?2",params![chat_id,uid]).await?.into_iter().next())
@@ -972,21 +959,30 @@ impl Db {
         endgame_type: &str,
         season_start: &str,
     ) -> anyhow::Result<Vec<LeaderboardEntry>> {
-        let mut rows=self.connection()?.query(
-            "SELECT r.uid,u.telegram_user_id,u.nickname,r.total_score,r.data_json,r.season_end FROM users u
-             JOIN endgame_results r ON r.id=(SELECT MAX(x.id) FROM endgame_results x WHERE x.uid=u.uid AND x.endgame_type=?2 AND x.season_start=?3)
-             WHERE u.chat_id=?1 ORDER BY r.total_score DESC",params![chat_id,endgame_type,season_start]).await?;
+        let mut rows = self.connection()?.query(
+            "SELECT r.uid,u.nickname,r.total_score,r.data_json,r.season_end,r.fetched_at FROM users u
+             JOIN endgame_results r ON r.id=(SELECT MAX(x.id) FROM endgame_results x
+                 WHERE x.uid=u.uid AND x.endgame_type=?2 AND x.season_start=?3)
+             WHERE u.chat_id=?1 ORDER BY r.uid",
+            params![chat_id, endgame_type, season_start],
+        ).await?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().await? {
+            let Some((total_score, details)) =
+                leaderboard_score(endgame_type, r.get(2)?, &r.get::<String>(3)?)
+            else {
+                continue;
+            };
             out.push(LeaderboardEntry {
                 uid: r.get(0)?,
-                telegram_user_id: r.get(1)?,
-                nickname: r.get(2)?,
-                total_score: r.get(3)?,
-                data_json: r.get(4)?,
-                season_end: r.get(5)?,
+                nickname: r.get(1)?,
+                total_score,
+                details,
+                season_end: r.get(4)?,
+                fetched_at: r.get(5)?,
             });
         }
+        out.sort_by_key(|entry| std::cmp::Reverse(entry.total_score));
         Ok(out)
     }
     #[tracing::instrument(
@@ -1032,41 +1028,53 @@ impl Db {
     }
     #[tracing::instrument(
         target = "rustverse::bot",
-        name = "db.get_latest_result_json",
+        name = "db.find_latest_result",
         skip_all,
         err
     )]
-    pub async fn get_latest_result_json(
+    pub async fn find_latest_result<T>(
         &self,
         uid: &str,
         endgame_type: &str,
-    ) -> anyhow::Result<Option<String>> {
-        self.optional_string("SELECT data_json FROM endgame_results WHERE uid=?1 AND endgame_type=?2 ORDER BY id DESC LIMIT 1",params![uid,endgame_type]).await
-    }
-    #[tracing::instrument(
-        target = "rustverse::bot",
-        name = "db.get_current_and_previous_result",
-        skip_all,
-        err
-    )]
-    pub async fn get_current_and_previous_result(
-        &self,
-        uid: &str,
-        endgame_type: &str,
-    ) -> anyhow::Result<Vec<SeasonResult>> {
-        let mut rows=self.connection()?.query(
-            "SELECT season_start,total_score,data_json FROM endgame_results r WHERE r.uid=?1 AND r.endgame_type=?2
-             AND r.id=(SELECT MAX(x.id) FROM endgame_results x WHERE x.uid=r.uid AND x.endgame_type=r.endgame_type AND x.season_start=r.season_start)
-             ORDER BY season_start DESC LIMIT 2",params![uid,endgame_type]).await?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next().await? {
-            out.push(SeasonResult {
-                season_start: r.get(0)?,
-                total_score: r.get(1)?,
-                data_json: r.get(2)?,
-            });
+        select: impl Fn(SeasonResult) -> Option<T>,
+    ) -> anyhow::Result<Option<T>> {
+        // Walk the existing (uid, endgame_type, season_start, rowid) index backwards.
+        let mut rows = self
+            .connection()?
+            .query(
+                "SELECT season_start,total_score,data_json FROM endgame_results
+                 WHERE uid=?1 AND endgame_type=?2 ORDER BY season_start DESC, id DESC",
+                params![uid, endgame_type],
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            if let Some(value) = select(SeasonResult::from_row(&row)?) {
+                return Ok(Some(value));
+            }
         }
-        Ok(out)
+        Ok(None)
+    }
+    #[tracing::instrument(target = "rustverse::bot", name = "db.previous_result", skip_all, err)]
+    pub async fn previous_result(
+        &self,
+        uid: &str,
+        endgame_type: &str,
+        before: &str,
+    ) -> anyhow::Result<Option<SeasonResult>> {
+        let mut rows = self
+            .connection()?
+            .query(
+                "SELECT season_start,total_score,data_json FROM endgame_results
+             WHERE uid=?1 AND endgame_type=?2 AND season_start<>'' AND season_start<?3
+             ORDER BY season_start DESC, id DESC LIMIT 1",
+                params![uid, endgame_type, before],
+            )
+            .await?;
+        rows.next()
+            .await?
+            .as_ref()
+            .map(SeasonResult::from_row)
+            .transpose()
     }
     #[tracing::instrument(target = "rustverse::bot", name = "db.cache_avatars", skip_all, err)]
     pub async fn cache_avatars(&self, uid: &str, names: &[(i64, &str)]) -> anyhow::Result<()> {
@@ -1342,7 +1350,7 @@ impl Db {
         let mut rows = self
             .connection()?
             .query(
-                "SELECT chat_id,COUNT(*) FROM users GROUP BY chat_id ORDER BY chat_id",
+                "SELECT chat_id,COUNT(*) FROM users WHERE chat_id<0 GROUP BY chat_id ORDER BY chat_id",
                 (),
             )
             .await?;
@@ -1361,22 +1369,26 @@ impl Db {
         chat_id: i64,
         endgame_type: &str,
     ) -> anyhow::Result<Vec<WebLeaderboardEntry>> {
-        let mut rows=self.connection()?.query(
-            "SELECT r.uid,u.nickname,r.total_score,r.season_start,r.season_end,r.fetched_at FROM users u
-             JOIN endgame_results r ON r.id=(SELECT MAX(x.id) FROM endgame_results x WHERE x.uid=u.uid AND x.endgame_type=?2)
-             WHERE u.chat_id=?1 ORDER BY r.total_score DESC,r.uid",params![chat_id,endgame_type]).await?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next().await? {
-            out.push(WebLeaderboardEntry {
-                uid: r.get(0)?,
-                nickname: r.get(1)?,
-                total_score: r.get(2)?,
-                season_start: r.get(3)?,
-                season_end: r.get(4)?,
-                fetched_at: r.get(5)?,
-            });
+        // A private Telegram chat ID is the participant's user ID.
+        if chat_id >= 0 {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let Some(season_start) = self.get_latest_season_start(chat_id, endgame_type).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .get_latest_results(chat_id, endgame_type, &season_start)
+            .await?
+            .into_iter()
+            .map(|entry| WebLeaderboardEntry {
+                uid: entry.uid,
+                nickname: entry.nickname,
+                total_score: entry.total_score.into(),
+                season_start: season_start.clone(),
+                season_end: entry.season_end,
+                fetched_at: entry.fetched_at,
+            })
+            .collect())
     }
     #[tracing::instrument(target = "rustverse::bot", name = "db.web_history", skip_all, err)]
     pub async fn web_history(
@@ -1413,11 +1425,55 @@ pub struct UserRow {
 #[derive(Debug, Clone)]
 pub struct LeaderboardEntry {
     pub uid: String,
-    pub telegram_user_id: i64,
     pub nickname: Option<String>,
-    pub total_score: i64,
-    pub data_json: String,
+    pub total_score: u32,
+    pub details: LeaderboardDetails,
     pub season_end: String,
+    pub fetched_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum LeaderboardDetails {
+    DeadlyAssault {
+        stars: u8,
+        hard_stars: u8,
+        normal_score: u32,
+        hard_score: u32,
+    },
+    Shiyu {
+        rating: Option<String>,
+    },
+}
+
+// The stored score is the normal-mode score. Only rankings add the hard rooms.
+fn leaderboard_score(kind: &str, score: i64, data_json: &str) -> Option<(u32, LeaderboardDetails)> {
+    use rustverse::models::zzz::{ZZZDeadlyAssault, ZZZShiyuDefense};
+    match kind {
+        "deadly_assault" => {
+            let mut data: ZZZDeadlyAssault = serde_json::from_str(data_json).ok()?;
+            data.total_score.get_or_insert(score);
+            let details = LeaderboardDetails::DeadlyAssault {
+                stars: data.total_star.unwrap_or_default().try_into().ok()?,
+                hard_stars: data.hard_stars().try_into().ok()?,
+                normal_score: data.normal_score().try_into().ok()?,
+                hard_score: data.hard_score().try_into().ok()?,
+            };
+            Some((data.leaderboard_score().try_into().ok()?, details))
+        }
+        "shiyu_defense" => {
+            let data: ZZZShiyuDefense = serde_json::from_str(data_json).ok()?;
+            // Older season-only snapshots have a default score of zero.
+            if score == 0 && data.brief.as_ref().and_then(|b| b.score).is_none() {
+                return None;
+            }
+            let rating = data
+                .brief
+                .and_then(|b| b.rating)
+                .filter(|s| !s.trim().is_empty());
+            Some((score.try_into().ok()?, LeaderboardDetails::Shiyu { rating }))
+        }
+        _ => None,
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WebChatSummary {
@@ -1446,6 +1502,16 @@ pub struct SeasonResult {
     pub season_start: String,
     pub total_score: i64,
     pub data_json: String,
+}
+
+impl SeasonResult {
+    fn from_row(row: &libsql::Row) -> anyhow::Result<Self> {
+        Ok(Self {
+            season_start: row.get(0)?,
+            total_score: row.get(1)?,
+            data_json: row.get(2)?,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1578,6 +1644,97 @@ mod tests {
             1
         );
         assert_eq!(db.web_history("123456789", 10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn shiyu_scores_without_ratings_count_in_both_rankings() {
+        let db = Db::new_test().await.unwrap();
+        let kind = "shiyu_defense";
+        let season = "2026-12-04 04:00:00";
+        for (uid, score, json) in [
+            ("111111", 32_000, r#"{"brief":{"score":32000}}"#),
+            ("222222", 0, r#"{"brief":{"score":0,"rating":null}}"#),
+            ("333333", 0, r#"{"brief":null}"#),
+        ] {
+            db.add_user(-44, 1, uid, None).await.unwrap();
+            db.insert_result(uid, kind, season, "", score, json)
+                .await
+                .unwrap();
+        }
+        let telegram = db.get_latest_results(-44, kind, season).await.unwrap();
+        let web = db.web_leaderboard(-44, kind).await.unwrap();
+        assert_eq!(telegram.len(), 2);
+        assert_eq!(web.len(), 2);
+        for (i, (uid, score)) in [("111111", 32_000), ("222222", 0)].into_iter().enumerate() {
+            assert_eq!(telegram[i].uid, uid);
+            assert_eq!(telegram[i].total_score, score);
+            assert!(matches!(
+                telegram[i].details,
+                LeaderboardDetails::Shiyu { rating: None }
+            ));
+            assert_eq!(web[i].uid, uid);
+            assert_eq!(web[i].total_score, i64::from(score));
+        }
+    }
+
+    #[tokio::test]
+    async fn public_and_telegram_rankings_share_the_season_and_scores() {
+        let db = Db::new_test().await.unwrap();
+        let chat = -44;
+        let da = "deadly_assault";
+        let shiyu = "shiyu_defense";
+        let previous = "2026-11-06 04:00:00";
+        let current = "2026-11-20 04:00:00";
+        for uid in ["111111", "222222", "333333"] {
+            db.add_user(chat, 10, uid, None).await.unwrap();
+        }
+        db.add_user(-55, 11, "444444", None).await.unwrap();
+        for (uid, season, normal, hard) in [
+            ("111111", current, 50_000, 0),
+            ("111111", current, 60_000, 20_000),
+            ("222222", current, 70_000, 0),
+            ("333333", previous, 90_000, 0),
+            ("444444", "2026-12-04 04:00:00", 99_000, 0),
+        ] {
+            let json = serde_json::json!({"total_score":normal, "total_star":9,
+                "hard_list":[{"score":hard, "star":1}]});
+            db.insert_result(uid, da, season, "end", normal, &json.to_string())
+                .await
+                .unwrap();
+            db.insert_result(
+                uid,
+                shiyu,
+                season,
+                "end",
+                normal,
+                r#"{"brief":{"rating":"S"}}"#,
+            )
+            .await
+            .unwrap();
+        }
+        for (kind, expected) in [
+            (da, [("111111", 80_000), ("222222", 70_000)]),
+            (shiyu, [("222222", 70_000), ("111111", 60_000)]),
+        ] {
+            let season = db
+                .get_latest_season_start(chat, kind)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(season, current);
+            let entries = db.get_latest_results(chat, kind, &season).await.unwrap();
+            let public = db.web_leaderboard(chat, kind).await.unwrap();
+            assert_eq!(entries.len(), expected.len());
+            assert_eq!(public.len(), expected.len());
+            for ((entry, row), (uid, score)) in entries.iter().zip(public).zip(expected) {
+                assert_eq!((entry.uid.as_str(), entry.total_score), (uid, score));
+                assert_eq!((row.uid.as_str(), row.total_score), (uid, i64::from(score)));
+                assert_eq!(row.season_start, current);
+            }
+            let final_board = db.get_latest_results(chat, kind, previous).await.unwrap();
+            assert_eq!(final_board.len(), 1);
+            assert_eq!(final_board[0].uid, "333333");
+        }
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 use reqwest::Client;
+use std::time::Duration;
 
 use super::agent_cache;
 use super::ds;
@@ -16,9 +17,7 @@ fn resolve_server<'a>(uid: &str, explicit: Option<&'a str>) -> Result<&'a str, H
                 "invalid_uid",
                 "Не удалось определить игровой сервер по UID.",
             );
-            HoyoverseError::Other(format!(
-                "Cannot detect server from UID '{uid}'. Use --server explicitly."
-            ))
+            HoyoverseError::InvalidUid
         }),
     }
 }
@@ -26,6 +25,14 @@ fn resolve_server<'a>(uid: &str, explicit: Option<&'a str>) -> Result<&'a str, H
 const ZZZ_BASE_URL: &str = "https://sg-act-nap-api.hoyolab.com";
 const ZZZ_AVATAR_URL: &str = "https://sg-act-public-api.hoyolab.com";
 const CARD_URL: &str = "https://sg-public-api.hoyolab.com";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn http_client() -> reqwest::ClientBuilder {
+    Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+}
 
 const UA_STRING: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
@@ -133,13 +140,8 @@ fn decode_response<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Hoyo
 
 pub struct ZZZClient {
     client: Client,
-    cookies: String,
-    #[allow(dead_code)]
-    ltoken: String,
-    #[allow(dead_code)]
+    cookies: reqwest::header::HeaderValue,
     ltuid: String,
-    #[allow(dead_code)]
-    ltmid: String,
 }
 
 impl ZZZClient {
@@ -153,47 +155,45 @@ impl ZZZClient {
         ltuid_v2: impl Into<String>,
         ltoken_v2: impl Into<String>,
         ltmid_v2: impl Into<String>,
-    ) -> Self {
+    ) -> Result<Self, HoyoverseError> {
         let ltuid = ltuid_v2.into();
         let ltoken = ltoken_v2.into();
         let ltmid = ltmid_v2.into();
-
-        let cookies = format!(
-            "ltoken_v2={ltoken}; ltuid_v2={ltuid}; ltmid_v2={ltmid}",
-            ltoken = ltoken,
-            ltuid = ltuid,
-            ltmid = ltmid,
-        );
-
-        Self {
-            client: Client::new(),
-            cookies,
-            ltoken,
-            ltuid,
-            ltmid,
+        if [&ltuid, &ltoken, &ltmid]
+            .iter()
+            .any(|value| value.trim().is_empty() || value.contains(';'))
+        {
+            return Err(HoyoverseError::InvalidCookie);
         }
+        let mut cookies = reqwest::header::HeaderValue::from_str(&format!(
+            "ltoken_v2={ltoken}; ltuid_v2={ltuid}; ltmid_v2={ltmid}"
+        ))
+        .map_err(|_| HoyoverseError::InvalidCookie)?;
+        cookies.set_sensitive(true);
+        Ok(Self {
+            client: http_client().build()?,
+            cookies,
+            ltuid,
+        })
     }
 
     /// Create a client from a raw Cookie header string.
     /// The string should contain `ltoken_v2=...; ltuid_v2=...; ltmid_v2=...`.
     pub fn from_cookie_string(cookie_header: &str) -> Result<Self, HoyoverseError> {
-        fn extract(cookie: &str, key: &str) -> Option<String> {
+        fn extract(cookie: &str, key: &str) -> Result<String, HoyoverseError> {
             cookie
                 .split(';')
-                .map(|s| s.trim())
-                .find(|s| s.starts_with(&format!("{key}=")))
-                .and_then(|s| s.split('=').nth(1))
-                .map(|v| v.to_string())
+                .filter_map(|s| s.trim().split_once('='))
+                .find(|(name, value)| *name == key && !value.is_empty())
+                .map(|(_, value)| value.to_owned())
+                .ok_or(HoyoverseError::InvalidCookie)
         }
 
-        let ltuid = extract(cookie_header, "ltuid_v2")
-            .ok_or_else(|| HoyoverseError::Other("ltuid_v2 not found in cookie".into()))?;
-        let ltoken = extract(cookie_header, "ltoken_v2")
-            .ok_or_else(|| HoyoverseError::Other("ltoken_v2 not found in cookie".into()))?;
-        let ltmid = extract(cookie_header, "ltmid_v2")
-            .ok_or_else(|| HoyoverseError::Other("ltmid_v2 not found in cookie".into()))?;
-
-        Ok(Self::new(ltuid, ltoken, ltmid))
+        Self::new(
+            extract(cookie_header, "ltuid_v2")?,
+            extract(cookie_header, "ltoken_v2")?,
+            extract(cookie_header, "ltmid_v2")?,
+        )
     }
 
     /// Build common headers for requests that need DS.
@@ -217,7 +217,7 @@ impl ZZZClient {
             REFERER,
             HeaderValue::from_static("https://act.hoyolab.com/"),
         );
-        headers.insert(COOKIE, HeaderValue::from_str(&self.cookies).unwrap());
+        headers.insert(COOKIE, self.cookies.clone());
         headers.insert("DS", HeaderValue::from_str(&ds::generate_ds()).unwrap());
         headers
     }
@@ -238,13 +238,12 @@ impl ZZZClient {
         let resp = request.send().await.inspect_err(trace_transport_error)?;
         let status = resp.status();
         tracing::Span::current().record("http.response.status_code", i64::from(status.as_u16()));
-        let text = resp.text().await.inspect_err(trace_transport_error)?;
-
         if !status.is_success() {
             trace_error("http_status", &format!("HoYoLAB вернул HTTP {status}."));
-            return Err(HoyoverseError::Other(format!("HTTP {status}: {text}")));
+            return Err(HoyoverseError::HttpStatus(status.as_u16()));
         }
 
+        let text = resp.text().await.inspect_err(trace_transport_error)?;
         decode_response(&text)
     }
 
@@ -442,6 +441,77 @@ impl ZZZClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cookie_errors_do_not_expose_values_or_panic_when_building_headers() {
+        for token in ["", "  ", "private\nvalue", "token; other=value"] {
+            assert!(matches!(
+                ZZZClient::new("1", token, "2"),
+                Err(HoyoverseError::InvalidCookie)
+            ));
+        }
+        for token in ["", "private\nvalue"] {
+            let cookie = format!("ltuid_v2=1; ltoken_v2={token}; ltmid_v2=2");
+            assert!(matches!(
+                ZZZClient::from_cookie_string(&cookie),
+                Err(HoyoverseError::InvalidCookie)
+            ));
+        }
+        let client =
+            ZZZClient::from_cookie_string("ltuid_v2=1; ltoken_v2=private==; ltmid_v2=2").unwrap();
+        let headers = client.headers_with_ds();
+        assert_eq!(
+            headers[reqwest::header::COOKIE],
+            ZZZClient::new("1", "private==", "2").unwrap().cookies
+        );
+        assert!(headers[reqwest::header::COOKIE].is_sensitive());
+        assert!(
+            headers[reqwest::header::COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("private==;")
+        );
+        assert!(!format!("{headers:?}").contains("private"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_requests_respect_both_deadlines() {
+        use reqwest::dns::{Name, Resolve, Resolving};
+        use std::sync::Arc;
+        use tokio::time::{Instant, timeout};
+
+        struct StalledDns;
+        impl Resolve for StalledDns {
+            fn resolve(&self, _: Name) -> Resolving {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        // Make the total deadline win on the second request without opening sockets.
+        for (builder, expected) in [
+            (http_client(), CONNECT_TIMEOUT),
+            (
+                http_client().connect_timeout(REQUEST_TIMEOUT * 2),
+                REQUEST_TIMEOUT,
+            ),
+        ] {
+            let client = builder
+                .no_proxy()
+                .dns_resolver(Arc::new(StalledDns))
+                .build()
+                .unwrap();
+            let start = Instant::now();
+            let error = timeout(
+                REQUEST_TIMEOUT * 3,
+                client.get("https://example.invalid").send(),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(error.is_timeout(), "{error}");
+            assert!((expected..expected + Duration::from_millis(10)).contains(&start.elapsed()));
+        }
+    }
 
     #[test]
     fn error_responses_do_not_require_a_successful_payload_shape() {

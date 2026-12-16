@@ -29,7 +29,7 @@ pub(crate) struct ToolSpec {
     pub(crate) parameters: Value,
 }
 
-pub(crate) fn version_parameter() -> Value {
+fn version_parameter() -> Value {
     json!({"type":["string","null"],"description":"Exact revision (beta_X.Y.Z_N, creator_X.Y.Z_N, release_X.Y.Z_N) or branch ('release' or 'beta'). For current live endgame use 'release'. Null reuses the pinned version or defaults to the newest. Reuse the returned version for later pages."})
 }
 
@@ -427,6 +427,13 @@ impl KitTools {
 
     async fn call(&mut self, name: &str, args: Value) -> Result<Value> {
         match name {
+            "list_nanoka_versions" => {
+                self.seasons
+                    .as_mut()
+                    .context("Season tools unavailable")?
+                    .versions(args)
+                    .await
+            }
             "list_endgame_seasons" | "get_endgame_season" => {
                 self.season_request(name, args, chrono::Utc::now()).await
             }

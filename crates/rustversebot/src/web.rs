@@ -386,6 +386,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_registrations_stay_out_of_public_chats_and_boards() {
+        let state = test_state().await;
+        let uid = "150000001";
+        let kind = "deadly_assault";
+        for id in [state.admin_id, 22222222] {
+            state
+                .db
+                .add_user(id, id, uid, Some("private"))
+                .await
+                .unwrap();
+        }
+        state
+            .db
+            .add_user(-44, 33333333, uid, Some("public"))
+            .await
+            .unwrap();
+        state
+            .db
+            .insert_result(
+                uid,
+                kind,
+                "2026-11-20",
+                "",
+                10,
+                r#"{"total_score":10,"total_star":1,"nick_name":"private"}"#,
+            )
+            .await
+            .unwrap();
+        // The Telegram command in a private chat still has access to its own ranking.
+        assert_eq!(
+            state
+                .db
+                .get_latest_results(22222222, kind, "2026-11-20")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let app = router(state, None);
+        for (path, expected) in [
+            (
+                "/api/chats",
+                serde_json::json!([{"chat_id":-44,"user_count":1}]),
+            ),
+            (
+                "/api/chats/22222222/leaderboard/deadly_assault",
+                serde_json::json!([]),
+            ),
+            (
+                "/api/chats/1/leaderboard/deadly_assault",
+                serde_json::json!([]),
+            ),
+        ] {
+            let response = admin_request(&app, "GET", path, None, "").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                expected
+            );
+        }
+        let response = admin_request(
+            &app,
+            "GET",
+            "/api/chats/-44/leaderboard/deadly_assault",
+            None,
+            "",
+        )
+        .await;
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows[0]["nickname"], "public");
+        assert!(!rows.to_string().contains("33333333"));
+        assert!(!rows.to_string().contains("private"));
+    }
+
+    #[tokio::test]
     async fn public_responses_do_not_leak_cookie_or_admin_id() {
         let state = test_state().await;
         state.db.set_cookie("super-secret-cookie").await.unwrap();

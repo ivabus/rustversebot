@@ -124,6 +124,8 @@ const TEMPLATES: &[EmbeddedTemplate] = &[
     template!("refetch_uid_error", "txt"),
     template!("invalid_uid", "txt"),
     template!("data_not_public", "txt"),
+    template!("card_unavailable", "txt"),
+    template!("hoyolab_error", "txt"),
     template!("error_generic", "txt"),
     template!("not_admin", "txt"),
     template!("cache_miss", "txt"),
@@ -168,6 +170,31 @@ impl TemplateEngine {
         }
 
         Ok(Self { env })
+    }
+
+    /// Only pass a category and a numeric code to Telegram. Provider messages,
+    /// deserialization diagnostics and transport errors may include private data.
+    pub fn hoyolab_error(&self, error: impl Into<anyhow::Error>) -> anyhow::Result<String> {
+        use rustverse::error::HoyoverseError as Error;
+        let error = error.into();
+        let (kind, code) = match error.downcast_ref::<Error>() {
+            Some(Error::InvalidUid) => ("invalid_uid", None),
+            Some(Error::InvalidCookie) => ("invalid_cookie", None),
+            Some(Error::Api { retcode, .. }) => ("api", Some(*retcode)),
+            Some(Error::HttpStatus(status)) => ("status", Some(i64::from(*status))),
+            Some(Error::Http(e)) if e.is_timeout() => ("timeout", None),
+            Some(Error::Http(_)) => ("network", None),
+            Some(Error::Auth) => ("auth", None),
+            Some(Error::DataNotPublic) => ("private", None),
+            Some(Error::Deserialize(_)) => ("decode", None),
+            Some(Error::Other(_)) | None => ("unknown", None),
+        };
+        Ok(self
+            .render(
+                "hoyolab_error",
+                &serde_json::json!({ "kind": kind, "code": code }),
+            )?
+            .text)
     }
 
     pub fn render<S: serde::Serialize>(
@@ -246,6 +273,77 @@ mod tests {
             files, registered,
             "every templates/*.j2 file must be embedded exactly once"
         );
+    }
+
+    #[test]
+    fn hoyolab_errors_only_expose_public_details() {
+        use rustverse::error::HoyoverseError;
+        let engine = TemplateEngine::new().unwrap();
+        let secret = "private upstream response".repeat(300);
+        for error in [
+            HoyoverseError::Api {
+                retcode: 42,
+                message: secret.clone(),
+            },
+            HoyoverseError::Deserialize(secret.clone()),
+            HoyoverseError::Other(secret.clone()),
+        ] {
+            let wrapped = anyhow::Error::new(error).context("private context");
+            let message = engine.hoyolab_error(wrapped).unwrap();
+            assert!(!message.contains("private"));
+            assert!(!message.is_empty() && message.len() < 256);
+        }
+        let message = engine
+            .hoyolab_error(HoyoverseError::HttpStatus(503))
+            .unwrap();
+        assert!(message.contains("HTTP 503"));
+        let message = engine
+            .hoyolab_error(HoyoverseError::Api {
+                retcode: -42,
+                message: secret,
+            })
+            .unwrap();
+        assert!(message.contains("-42") && !message.contains("private"));
+    }
+
+    #[test]
+    fn refetch_templates_distinguish_partial_updates_and_empty_results() {
+        let engine = TemplateEngine::new().unwrap();
+        for error in [None, Some("HoYoLAB вернул ошибку HTTP 503.")] {
+            let message = engine
+                .render(
+                    "refetch_uid_success",
+                    &json!({
+                        "uid": "150000001", "missing": "Shiyu Defense", "error": error
+                    }),
+                )
+                .unwrap()
+                .text;
+            assert!(message.contains("Shiyu Defense") && message.contains("один режим"));
+            assert!(message.contains(error.unwrap_or("пока нет результатов.")));
+            let summary = engine
+                .render(
+                    "refetch_all_result",
+                    &json!({
+                        "complete": 2, "partial": 1, "not_public": 0, "no_results": 0,
+                        "failed": 0, "first_error": error
+                    }),
+                )
+                .unwrap()
+                .text;
+            assert!(summary.contains("Один режим — 1"));
+            assert_eq!(summary.contains("HTTP 503"), error.is_some());
+        }
+        let empty = engine
+            .render(
+                "refetch_uid_not_public",
+                &json!({
+                    "uid": "150000001", "empty": true
+                }),
+            )
+            .unwrap()
+            .text;
+        assert!(empty.contains("нет результатов") && !empty.contains("недоступна"));
     }
 
     #[test]

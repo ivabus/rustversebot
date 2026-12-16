@@ -2,6 +2,7 @@ use crate::season_time::{EUROPE_SERVER, display_wall_time, moscow_date, moscow_t
 use crate::telegram_trace::TraceRequest;
 use chrono::{DateTime, Utc};
 use nanoka::types::{EndgameType, SeasonMeta};
+use rustverse::models::zzz::ZZZShiyuDefense;
 use std::{collections::HashMap, sync::Arc};
 use teloxide::{
     prelude::*,
@@ -649,6 +650,11 @@ async fn cmd_register(bot: &Bot, msg: Message, uid: &str, state: &BotState) -> a
                 )
                 .await?;
         }
+        Err(VerificationError::MissingCookie) => {
+            BotTemplateSender::new(bot, &state.templates)
+                .send_message(chat_id, "no_cookie", &())
+                .await?;
+        }
         Err(VerificationError::DataNotPublic) => {
             BotTemplateSender::new(bot, &state.templates)
                 .send_message(
@@ -663,7 +669,7 @@ async fn cmd_register(bot: &Bot, msg: Message, uid: &str, state: &BotState) -> a
                 .send_message(
                     chat_id,
                     "register_error",
-                    &serde_json::json!({ "uid": uid, "error": e.to_string() }),
+                    &serde_json::json!({ "uid": uid, "error": state.templates.hoyolab_error(e)? }),
                 )
                 .await?;
         }
@@ -821,7 +827,7 @@ async fn cmd_cookie(bot: &Bot, msg: Message, cookie: &str, state: &BotState) -> 
                     .send_message(
                         chat_id,
                         "cookie_invalid",
-                        &serde_json::json!({ "error": e.to_string() }),
+                        &serde_json::json!({ "error": state.templates.hoyolab_error(e)? }),
                     )
                     .await?;
             }
@@ -831,7 +837,7 @@ async fn cmd_cookie(bot: &Bot, msg: Message, cookie: &str, state: &BotState) -> 
                 .send_message(
                     chat_id,
                     "cookie_invalid",
-                    &serde_json::json!({ "error": e.to_string() }),
+                    &serde_json::json!({ "error": state.templates.hoyolab_error(e)? }),
                 )
                 .await?;
         }
@@ -865,7 +871,6 @@ async fn cmd_refetch_all(bot: &Bot, msg: Message, state: &BotState) -> anyhow::R
         return Ok(());
     }
 
-    tracing::Span::current().record("cache.hit", false);
     let cookie = match state.db.get_cookie().await? {
         Some(c) => c,
         None => {
@@ -876,13 +881,24 @@ async fn cmd_refetch_all(bot: &Bot, msg: Message, state: &BotState) -> anyhow::R
         }
     };
 
-    match scheduler::fetch_all_users(&cookie, state).await {
-        Ok((ok, err)) => {
+    match scheduler::fetch_all_users(&cookie, &state.db).await {
+        Ok(summary) => {
+            let first_error = summary
+                .first_error
+                .map(|error| state.templates.hoyolab_error(error))
+                .transpose()?;
             BotTemplateSender::new(bot, &state.templates)
                 .send_message(
                     chat_id,
                     "refetch_all_result",
-                    &serde_json::json!({ "ok": ok, "err": err }),
+                    &serde_json::json!({
+                        "complete": summary.complete,
+                        "partial": summary.partial,
+                        "not_public": summary.not_public,
+                        "no_results": summary.no_results,
+                        "failed": summary.failed,
+                        "first_error": first_error,
+                    }),
                 )
                 .await?;
         }
@@ -891,7 +907,7 @@ async fn cmd_refetch_all(bot: &Bot, msg: Message, state: &BotState) -> anyhow::R
                 .send_message(
                     chat_id,
                     "refetch_all_error",
-                    &serde_json::json!({ "error": e.to_string() }),
+                    &serde_json::json!({ "error": state.templates.hoyolab_error(e)? }),
                 )
                 .await?;
         }
@@ -942,35 +958,31 @@ async fn cmd_refetch_uid(
         }
     };
 
-    match scheduler::fetch_single_user(&cookie, uid, state).await {
-        Ok(true) => {
-            BotTemplateSender::new(bot, &state.templates)
-                .send_message(
-                    chat_id,
-                    "refetch_uid_success",
-                    &serde_json::json!({ "uid": uid }),
-                )
-                .await?;
+    use scheduler::FetchOutcome;
+    let (template, data) = match scheduler::fetch_single_user(&cookie, uid, &state.db).await {
+        Ok(FetchOutcome::Complete) => ("refetch_uid_success", serde_json::json!({ "uid": uid })),
+        Ok(FetchOutcome::Partial { missing, error }) => (
+            "refetch_uid_success",
+            serde_json::json!({
+                "uid": uid, "missing": endgame_name(missing),
+                "error": error.map(|e| state.templates.hoyolab_error(e)).transpose()?,
+            }),
+        ),
+        Ok(FetchOutcome::NotPublic) => {
+            ("refetch_uid_not_public", serde_json::json!({ "uid": uid }))
         }
-        Ok(false) => {
-            BotTemplateSender::new(bot, &state.templates)
-                .send_message(
-                    chat_id,
-                    "refetch_uid_not_public",
-                    &serde_json::json!({ "uid": uid }),
-                )
-                .await?;
-        }
-        Err(e) => {
-            BotTemplateSender::new(bot, &state.templates)
-                .send_message(
-                    chat_id,
-                    "refetch_uid_error",
-                    &serde_json::json!({ "uid": uid, "error": e.to_string() }),
-                )
-                .await?;
-        }
-    }
+        Ok(FetchOutcome::NoResults) => (
+            "refetch_uid_not_public",
+            serde_json::json!({ "uid": uid, "empty": true }),
+        ),
+        Err(e) => (
+            "refetch_uid_error",
+            serde_json::json!({ "uid": uid, "error": state.templates.hoyolab_error(e)? }),
+        ),
+    };
+    BotTemplateSender::new(bot, &state.templates)
+        .send_message(chat_id, template, &data)
+        .await?;
 
     Ok(())
 }
@@ -1014,206 +1026,177 @@ async fn send_detail(
     }
 }
 
+struct Card<T> {
+    data: T,
+    comparison: Option<String>,
+}
+
+async fn cached_card<T: serde::de::DeserializeOwned>(
+    db: &crate::db::Db,
+    uid: &str,
+    kind: &str,
+    usable: impl Fn(&T) -> bool,
+) -> anyhow::Result<Option<Card<T>>> {
+    let cached = db
+        .find_latest_result(uid, kind, |row| {
+            let data = serde_json::from_str(&row.data_json).ok().filter(&usable)?;
+            Some((data, row))
+        })
+        .await?;
+    tracing::Span::current().record("cache.hit", cached.is_some());
+    let Some((data, current)) = cached else {
+        return Ok(None);
+    };
+    // A newer incomplete snapshot may belong to a different season than the displayed card.
+    let comparison = db
+        .previous_result(uid, kind, &current.season_start)
+        .await?
+        .and_then(|previous| format_season_comparison(kind, &[current, previous]));
+    Ok(Some(Card { data, comparison }))
+}
+
+async fn live_card<T>(
+    bot: &Bot,
+    state: &BotState,
+    chat_id: ChatId,
+    uid: &str,
+    command: &str,
+    fetch: impl AsyncFnOnce(
+        &rustverse::client::zzz::ZZZClient,
+    ) -> Result<T, rustverse::error::HoyoverseError>,
+    usable: impl FnOnce(&T) -> bool,
+) -> anyhow::Result<Option<Card<T>>> {
+    let sender = BotTemplateSender::new(bot, &state.templates);
+    let Some(cookie) = state.db.get_cookie().await? else {
+        sender.send_message(chat_id, "no_cookie", &()).await?;
+        return Ok(None);
+    };
+    let result = match rustverse::client::zzz::ZZZClient::from_cookie_string(&cookie) {
+        Ok(client) => {
+            log::info!("Cache miss: /{command} {uid}");
+            notify_cache_miss(bot, command, uid, state).await;
+            fetch(&client).await
+        }
+        Err(error) => Err(error),
+    };
+    let (template, context) = match result {
+        Ok(data) if usable(&data) => {
+            return Ok(Some(Card {
+                data,
+                comparison: None,
+            }));
+        }
+        Ok(_) => ("card_unavailable", serde_json::json!({ "uid": uid })),
+        Err(rustverse::error::HoyoverseError::DataNotPublic) => {
+            ("data_not_public", serde_json::json!({ "uid": uid }))
+        }
+        Err(error) => (
+            "error_generic",
+            serde_json::json!({ "error": state.templates.hoyolab_error(error)? }),
+        ),
+    };
+    sender.send_message(chat_id, template, &context).await?;
+    Ok(None)
+}
+
 #[tracing::instrument(target = "rustverse::bot", name = "card.deadly_assault", skip_all, err, fields(cache.hit = tracing::field::Empty))]
 async fn send_da(bot: &Bot, chat_id: ChatId, uid: &str, state: &BotState) -> anyhow::Result<()> {
-    if let Some(json) = state
-        .db
-        .get_latest_result_json(uid, "deadly_assault")
-        .await?
-        && let Ok(data) = serde_json::from_str::<rustverse::models::zzz::ZZZDeadlyAssault>(&json)
-        && data.has_data.unwrap_or(true)
+    let card = match cached_card(
+        &state.db,
+        uid,
+        "deadly_assault",
+        rustverse_images::can_render_da,
+    )
+    .await?
     {
-        tracing::Span::current().record("cache.hit", true);
-        let nick = resolve_nickname(state, uid, data.nick_name.as_deref()).await?;
-        let png = render_da(data).await?;
-        send_detail_photo(
-            bot,
-            state,
-            chat_id,
-            InputFile::memory(png),
-            "da",
-            &nick,
-            uid,
-        )
-        .await?;
-        return Ok(());
-    }
-
-    tracing::Span::current().record("cache.hit", false);
-    let cookie = match state.db.get_cookie().await? {
-        Some(c) => c,
+        Some(card) => card,
         None => {
-            BotTemplateSender::new(bot, &state.templates)
-                .send_message(chat_id, "no_cookie", &())
-                .await?;
-            return Ok(());
-        }
-    };
-
-    let client = match rustverse::client::zzz::ZZZClient::from_cookie_string(&cookie) {
-        Ok(c) => c,
-        Err(e) => {
-            BotTemplateSender::new(bot, &state.templates)
-                .send_message(
-                    chat_id,
-                    "error_generic",
-                    &serde_json::json!({ "error": e.to_string() }),
-                )
-                .await?;
-            return Ok(());
-        }
-    };
-
-    log::info!("Cache miss: /da {uid}");
-    let _ = notify_cache_miss(bot, "da", uid, state).await;
-
-    match client.get_deadly_assault(uid, None, "1").await {
-        Ok(data) => {
-            let nick = resolve_nickname(state, uid, data.nick_name.as_deref()).await?;
-            let png = render_da(data).await?;
-            send_detail_photo(
+            let Some(card) = live_card(
                 bot,
                 state,
                 chat_id,
-                InputFile::memory(png),
-                "da",
-                &nick,
                 uid,
+                "da",
+                async |client| client.get_deadly_assault(uid, None, "1").await,
+                rustverse_images::can_render_da,
             )
-            .await?;
+            .await?
+            else {
+                return Ok(());
+            };
+            card
         }
-        Err(rustverse::error::HoyoverseError::DataNotPublic) => {
-            BotTemplateSender::new(bot, &state.templates)
-                .send_message(
-                    chat_id,
-                    "data_not_public",
-                    &serde_json::json!({ "uid": uid }),
-                )
-                .await?;
-        }
-        Err(e) => {
-            BotTemplateSender::new(bot, &state.templates)
-                .send_message(
-                    chat_id,
-                    "error_generic",
-                    &serde_json::json!({ "error": e.to_string() }),
-                )
-                .await?;
-        }
-    }
+    };
+    let nick = resolve_nickname(&state.db, chat_id, uid, card.data.nick_name.as_deref()).await?;
+    let png = rustverse_images::da(&card.data).await?;
+    send_detail_photo(
+        bot,
+        state,
+        chat_id,
+        InputFile::memory(png),
+        DetailCaption {
+            uid,
+            nickname: &nick,
+            kind: "deadly_assault",
+            comparison: card.comparison,
+        },
+    )
+    .await
+}
 
-    Ok(())
+async fn cached_shiyu(
+    db: &crate::db::Db,
+    uid: &str,
+) -> anyhow::Result<Option<Card<ZZZShiyuDefense>>> {
+    cached_card(db, uid, "shiyu_defense", |data: &ZZZShiyuDefense| {
+        data.hadal_begin_time.is_some() && rustverse_images::shiyu_card_season(data).is_some()
+    })
+    .await
 }
 
 #[tracing::instrument(target = "rustverse::bot", name = "card.shiyu", skip_all, err, fields(cache.hit = tracing::field::Empty))]
 async fn send_shiyu(bot: &Bot, chat_id: ChatId, uid: &str, state: &BotState) -> anyhow::Result<()> {
-    if let Some(json) = state
-        .db
-        .get_latest_result_json(uid, "shiyu_defense")
-        .await?
-        && let Ok(data) = serde_json::from_str::<rustverse::models::zzz::ZZZShiyuDefense>(&json)
-        && data.hadal_begin_time.is_some()
-    {
-        tracing::Span::current().record("cache.hit", true);
-        let nick = resolve_nickname(state, uid, None).await?;
-        let png = render_shiyu(data, &nick, state).await?;
-        send_detail_photo(
-            bot,
-            state,
-            chat_id,
-            InputFile::memory(png),
-            "sd",
-            &nick,
-            uid,
-        )
-        .await?;
-        return Ok(());
-    }
-
-    let cookie = match state.db.get_cookie().await? {
-        Some(c) => c,
+    let card = match cached_shiyu(&state.db, uid).await? {
+        Some(card) => card,
         None => {
-            BotTemplateSender::new(bot, &state.templates)
-                .send_message(chat_id, "no_cookie", &())
-                .await?;
-            return Ok(());
-        }
-    };
-
-    let client = match rustverse::client::zzz::ZZZClient::from_cookie_string(&cookie) {
-        Ok(c) => c,
-        Err(e) => {
-            BotTemplateSender::new(bot, &state.templates)
-                .send_message(
-                    chat_id,
-                    "error_generic",
-                    &serde_json::json!({ "error": e.to_string() }),
-                )
-                .await?;
-            return Ok(());
-        }
-    };
-
-    log::info!("Cache miss: /shiyu {uid}");
-    let _ = notify_cache_miss(bot, "shiyu", uid, state).await;
-
-    match client.get_shiyu_defense(uid, None, "1").await {
-        Ok(data) => {
-            let nick = resolve_nickname(state, uid, None).await?;
-            let png = render_shiyu(data, &nick, state).await?;
-            send_detail_photo(
+            let Some(card) = live_card(
                 bot,
                 state,
                 chat_id,
-                InputFile::memory(png),
-                "sd",
-                &nick,
                 uid,
+                "shiyu",
+                async |client| client.get_shiyu_defense(uid, None, "1").await,
+                |data| rustverse_images::shiyu_card_season(data).is_some(),
             )
-            .await?;
+            .await?
+            else {
+                return Ok(());
+            };
+            card
         }
-        Err(rustverse::error::HoyoverseError::DataNotPublic) => {
-            BotTemplateSender::new(bot, &state.templates)
-                .send_message(
-                    chat_id,
-                    "data_not_public",
-                    &serde_json::json!({ "uid": uid }),
-                )
-                .await?;
-        }
-        Err(e) => {
-            BotTemplateSender::new(bot, &state.templates)
-                .send_message(
-                    chat_id,
-                    "error_generic",
-                    &serde_json::json!({ "error": e.to_string() }),
-                )
-                .await?;
-        }
-    }
-
-    Ok(())
-}
-
-async fn render_da(data: rustverse::models::zzz::ZZZDeadlyAssault) -> anyhow::Result<Vec<u8>> {
-    rustverse_images::da(&data).await
-}
-
-async fn render_shiyu(
-    data: rustverse::models::zzz::ZZZShiyuDefense,
-    nickname: &str,
-    state: &BotState,
-) -> anyhow::Result<Vec<u8>> {
-    let id = data
-        .zone_id
-        .and_then(|id| u64::try_from(id).ok())
-        .ok_or_else(|| anyhow::anyhow!("Shiyu player result has no valid season ID"))?;
+    };
+    let id = rustverse_images::shiyu_card_season(&card.data)
+        .ok_or_else(|| anyhow::anyhow!("Incomplete Shiyu player result"))?;
     let nanoka::types::AnySeasonDetail::Shiyu(season) =
         state.nanoka.get_detail_resolved(id).await?
     else {
         anyhow::bail!("Nanoka returned a non-Shiyu detail for season {id}");
     };
-    rustverse_images::shiyu(&data, &season, nickname).await
+    let nick = resolve_nickname(&state.db, chat_id, uid, None).await?;
+    let png = rustverse_images::shiyu(&card.data, &season, &nick).await?;
+    send_detail_photo(
+        bot,
+        state,
+        chat_id,
+        InputFile::memory(png),
+        DetailCaption {
+            uid,
+            nickname: &nick,
+            kind: "shiyu_defense",
+            comparison: card.comparison,
+        },
+    )
+    .await
 }
 
 fn parse_detail_callback(data: &str) -> Option<(&str, &str)> {
@@ -1283,40 +1266,47 @@ async fn send_uid_choice(
     Ok(())
 }
 
+fn history_url(
+    base: &str,
+    chat_id: ChatId,
+    uid: &str,
+    endgame_type: &str,
+) -> Result<url::Url, url::ParseError> {
+    let mut url = url::Url::parse(base)?;
+    url.set_path("/");
+    if chat_id.0 < 0 {
+        url.query_pairs_mut()
+            .append_pair("chat", &chat_id.0.to_string());
+    }
+    url.query_pairs_mut()
+        .append_pair("uid", uid)
+        .append_pair("kind", endgame_type);
+    Ok(url)
+}
+
+struct DetailCaption<'a> {
+    uid: &'a str,
+    nickname: &'a str,
+    kind: &'static str,
+    comparison: Option<String>,
+}
+
 async fn send_detail_photo(
     bot: &Bot,
     state: &BotState,
     chat_id: ChatId,
     photo: InputFile,
-    kind: &str,
-    nickname: &str,
-    uid: &str,
+    caption: DetailCaption<'_>,
 ) -> anyhow::Result<()> {
-    let endgame_type = if kind == "da" {
-        "deadly_assault"
-    } else {
-        "shiyu_defense"
-    };
-    let event = if kind == "da" {
-        "Deadly Assault"
-    } else {
-        "Shiyu Defense"
-    };
-    let comparison = season_comparison(state, uid, endgame_type).await?;
     let data = serde_json::json!({
-        "event": event,
-        "nickname": nickname,
-        "uid": uid,
-        "comparison": comparison,
+        "event": endgame_name(caption.kind),
+        "nickname": caption.nickname,
+        "uid": caption.uid,
+        "comparison": caption.comparison,
     });
     let sender = BotTemplateSender::new(bot, &state.templates);
     if let Some(base) = &state.public_web_url {
-        let mut url = url::Url::parse(base)?;
-        url.set_path("/");
-        url.query_pairs_mut()
-            .append_pair("chat", &chat_id.0.to_string())
-            .append_pair("uid", uid)
-            .append_pair("kind", endgame_type);
+        let url = history_url(base, chat_id, caption.uid, caption.kind)?;
         let keyboard = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::url(
             "История и график",
             url,
@@ -1330,18 +1320,6 @@ async fn send_detail_photo(
             .await?;
     }
     Ok(())
-}
-
-async fn season_comparison(
-    state: &BotState,
-    uid: &str,
-    endgame_type: &str,
-) -> anyhow::Result<Option<String>> {
-    let seasons = state
-        .db
-        .get_current_and_previous_result(uid, endgame_type)
-        .await?;
-    Ok(format_season_comparison(endgame_type, &seasons))
 }
 
 fn format_signed(value: i64) -> String {
@@ -1574,27 +1552,27 @@ async fn notify_cache_miss(bot: &Bot, cmd: &str, uid: &str, state: &BotState) {
 /// Check `nick_name`, the users table, and stored Deadly Assault results.
 /// Use the UID if these sources do not contain a nickname.
 async fn resolve_nickname(
-    state: &BotState,
+    db: &crate::db::Db,
+    chat_id: ChatId,
     uid: &str,
     api_nick: Option<&str>,
 ) -> anyhow::Result<String> {
     if let Some(n) = api_nick.filter(|n| !n.is_empty()) {
         return Ok(n.to_string());
     }
-    if let Some(n) = state.db.get_nickname_for_uid(uid).await? {
-        return Ok(n);
-    }
-    if let Some(json) = state
-        .db
-        .get_latest_result_json(uid, "deadly_assault")
-        .await?
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&json)
-        && let Some(n) = v.get("nick_name").and_then(|s| s.as_str())
+    if let Some(n) = db.get_user(chat_id.0, uid).await?.and_then(|u| u.nickname)
         && !n.is_empty()
     {
-        return Ok(n.to_string());
+        return Ok(n);
     }
-    Ok(uid.to_string())
+    let game_nick = db
+        .find_latest_result(uid, "deadly_assault", |row| {
+            let value: serde_json::Value = serde_json::from_str(&row.data_json).ok()?;
+            let name = value.get("nick_name")?.as_str()?;
+            (!name.is_empty()).then(|| name.to_owned())
+        })
+        .await?;
+    Ok(game_nick.unwrap_or_else(|| uid.to_owned()))
 }
 
 /// Resolve user input to a UID.
@@ -1623,6 +1601,7 @@ async fn resolve_uid(
 }
 
 enum VerificationError {
+    MissingCookie,
     DataNotPublic,
     Other(anyhow::Error),
 }
@@ -1636,7 +1615,7 @@ async fn verify_uid(state: &BotState, uid: &str) -> Result<Option<String>, Verif
         .get_cookie()
         .await
         .map_err(VerificationError::Other)?
-        .ok_or_else(|| VerificationError::Other(anyhow::anyhow!("Cookie not set")))?;
+        .ok_or(VerificationError::MissingCookie)?;
 
     let client = rustverse::client::zzz::ZZZClient::from_cookie_string(&cookie)
         .map_err(|e| VerificationError::Other(e.into()))?;
@@ -1662,9 +1641,7 @@ async fn verify_uid(state: &BotState, uid: &str) -> Result<Option<String>, Verif
         }
         Err(e) => {
             log::debug!("Shiyu check failed for {uid}: {e}");
-            Err(VerificationError::Other(anyhow::anyhow!(
-                "Не удалось проверить UID: {e}. Возможно, нет активного сезона. Попробуйте позже."
-            )))
+            Err(VerificationError::Other(e.into()))
         }
     }
 }
@@ -1727,40 +1704,41 @@ pub async fn build_top_image_and_caption(
 
     let png = match endgame_type {
         "deadly_assault" => {
-            let mut top: Vec<rustverse_images::TopDAItem> = entries
-                .iter()
+            let top = entries
+                .into_iter()
                 .filter_map(|e| {
-                    let data: rustverse::models::zzz::ZZZDeadlyAssault =
-                        serde_json::from_str(&e.data_json).ok()?;
-                    let stars = data.total_star? as u8;
-                    let nickname = e.nickname.clone().unwrap_or_else(|| e.uid.clone());
-                    let normal_score = u32::try_from(data.normal_score()).ok()?;
-                    let hard_score = u32::try_from(data.hard_score()).ok()?;
-                    let hard_stars = u8::try_from(data.hard_stars()).ok()?;
-                    Some(rustverse_images::TopDAItem {
-                        nickname,
+                    let crate::db::LeaderboardDetails::DeadlyAssault {
                         stars,
                         hard_stars,
-                        total_score: normal_score.saturating_add(hard_score),
+                        normal_score,
+                        hard_score,
+                    } = e.details
+                    else {
+                        return None;
+                    };
+                    Some(rustverse_images::TopDAItem {
+                        nickname: e.nickname.unwrap_or(e.uid),
+                        stars,
+                        hard_stars,
+                        total_score: e.total_score,
                         normal_score,
                         hard_score,
                     })
                 })
                 .collect();
-            top.sort_by_key(|item| std::cmp::Reverse(item.total_score));
             rustverse_images::top_da(&rustverse_images::TopDA { top }).await?
         }
         "shiyu_defense" => {
-            let top: Vec<rustverse_images::TopShiyuItem> = entries
-                .iter()
+            let top = entries
+                .into_iter()
                 .filter_map(|e| {
-                    let v: serde_json::Value = serde_json::from_str(&e.data_json).ok()?;
-                    let rating = v.get("brief")?.get("rating")?.as_str()?.to_string();
-                    let nickname = e.nickname.clone().unwrap_or_else(|| e.uid.clone());
+                    let crate::db::LeaderboardDetails::Shiyu { rating } = e.details else {
+                        return None;
+                    };
                     Some(rustverse_images::TopShiyuItem {
-                        nickname,
-                        rating,
-                        score: e.total_score as u32,
+                        nickname: e.nickname.unwrap_or(e.uid),
+                        rating: rating.unwrap_or_default(),
+                        score: e.total_score,
                     })
                 })
                 .collect();
@@ -1776,6 +1754,154 @@ pub async fn build_top_image_and_caption(
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[tokio::test]
+    async fn shiyu_cache_traces_missing_unusable_and_valid_snapshots() {
+        use tracing::Instrument;
+        use tracing_subscriber::prelude::*;
+        let db = crate::db::Db::new_test().await.unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        // Child database spans repeat their parent's fields in formatted output.
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+                .with_writer(file.reopen().unwrap())
+                .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                    meta.name() == "card.shiyu"
+                })),
+        );
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut snapshot = serde_json::json!({
+            "hadal_begin_time": {"year":2026,"month":11,"day":20,"hour":4,"minute":0,"second":0},
+            "brief": {"score":32000, "rank_percent":100},
+            "fitfh_layer_detail": {"layer_challenge_info_list":[{"layer_id":62053051}]}
+        });
+        let no_id = snapshot.to_string();
+        snapshot["zone_id"] = 69041.into();
+        let wrong_mode = snapshot.to_string();
+        snapshot["zone_id"] = 62053.into();
+        let valid = snapshot.to_string();
+        snapshot["brief"]["rank_percent"] = serde_json::Value::Null;
+        let no_rank = snapshot.to_string();
+        for (json, expected) in [
+            (None, false),
+            (Some(no_id), false),
+            (Some(wrong_mode), false),
+            (Some(valid), true),
+            (Some(no_rank), true),
+            (Some("invalid JSON".into()), true),
+        ] {
+            if let Some(json) = json {
+                db.insert_result("150000001", "shiyu_defense", "season", "", 0, &json)
+                    .await
+                    .unwrap();
+            }
+            let cached = cached_shiyu(&db, "150000001")
+                .instrument(tracing::info_span!(
+                    "card.shiyu",
+                    cache.hit = tracing::field::Empty
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                cached.map(|card| card.data.brief.unwrap().rank_percent),
+                expected.then_some(Some(100))
+            );
+        }
+        let traces = std::fs::read_to_string(file.path()).unwrap();
+        assert_eq!(traces.matches("cache.hit=false").count(), 3, "{traces}");
+        assert_eq!(traces.matches("cache.hit=true").count(), 3, "{traces}");
+    }
+
+    #[tokio::test]
+    async fn deadly_card_skips_newer_incomplete_results_and_other_players() {
+        let db = crate::db::Db::new_test().await.unwrap();
+        let kind = "deadly_assault";
+        for (uid, season, json) in [
+            (
+                "111111",
+                "2026-11-06",
+                r#"{"total_score":1,"total_star":1,"rank_percent":100}"#,
+            ),
+            (
+                "111111",
+                "2026-11-20",
+                r#"{"total_score":2,"total_star":2,"rank_percent":100}"#,
+            ),
+            (
+                "111111",
+                "2026-11-20",
+                r#"{"total_score":3,"rank_percent":100,"has_hard":true}"#,
+            ),
+            ("111111", "2026-12-04", r#"{"has_data":false}"#),
+            (
+                "222222",
+                "2026-12-04",
+                r#"{"total_score":4,"rank_percent":100}"#,
+            ),
+        ] {
+            let score = serde_json::from_str::<serde_json::Value>(json).unwrap()["total_score"]
+                .as_i64()
+                .unwrap_or_default();
+            db.insert_result(uid, kind, season, "", score, json)
+                .await
+                .unwrap();
+        }
+        let card = cached_card(&db, "111111", kind, rustverse_images::can_render_da)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.data.total_score, Some(2));
+        assert_eq!(card.comparison.as_deref(), Some("очки +1, звёзды +1"));
+    }
+
+    #[test]
+    fn history_links_omit_private_chat_ids() {
+        let base = "https://example.invalid";
+        let private = history_url(base, ChatId(22222222), "150000001", "shiyu_defense").unwrap();
+        assert_eq!(private.query(), Some("uid=150000001&kind=shiyu_defense"));
+        let group = history_url(base, ChatId(-44), "150000001", "deadly_assault").unwrap();
+        assert_eq!(
+            group.query(),
+            Some("chat=-44&uid=150000001&kind=deadly_assault")
+        );
+    }
+
+    #[tokio::test]
+    async fn display_nickname_only_uses_registrations_in_the_current_chat() {
+        let db = crate::db::Db::new_test().await.unwrap();
+        let uid = "150000001";
+        db.add_user(-1, 1, uid, Some("First")).await.unwrap();
+        db.add_user(-2, 2, uid, Some("Second")).await.unwrap();
+        assert_eq!(
+            resolve_nickname(&db, ChatId(-2), uid, None).await.unwrap(),
+            "Second"
+        );
+        assert_eq!(
+            resolve_nickname(&db, ChatId(-3), uid, None).await.unwrap(),
+            uid
+        );
+        db.insert_result(
+            uid,
+            "deadly_assault",
+            "2026-11-20",
+            "",
+            1,
+            r#"{"nick_name":"Game"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolve_nickname(&db, ChatId(-3), uid, None).await.unwrap(),
+            "Game"
+        );
+        assert_eq!(
+            resolve_nickname(&db, ChatId(-1), uid, Some("Live"))
+                .await
+                .unwrap(),
+            "Live"
+        );
+    }
 
     fn season_meta(sort: u32, begin: &str, end: &str) -> SeasonMeta {
         SeasonMeta {

@@ -107,14 +107,22 @@ async function loadHistory(uid) {
 
 async function init() {
   if (validKind(query.get("kind"))) kind.value = query.get("kind");
+  const uid = query.get("uid");
   try {
     const chats = await get("/api/chats");
+    const selected = chats.find(item => String(item.chat_id) === query.get("chat"));
+    if (validUid(uid) && !selected && chats.length) {
+      const placeholder = new Option("Выберите чат", "");
+      placeholder.disabled = true;
+      chat.add(placeholder);
+    }
     for (const item of chats) chat.add(new Option("Чат " + item.chat_id + " · " + item.user_count + " игр.", item.chat_id));
-    if (chats.some(item => String(item.chat_id) === query.get("chat"))) chat.value = query.get("chat");
-    if (chats.length) loadBoard();
-    else el("summary").textContent = "Нет зарегистрированных игроков.";
+    if (selected) chat.value = String(selected.chat_id);
+    else if (validUid(uid)) chat.value = "";
+    if (chat.value) loadBoard();
+    else el("summary").textContent = chats.length ? "Выберите чат, чтобы увидеть рейтинг." : "Нет зарегистрированных групп.";
   } catch { el("summary").textContent = "Не удалось загрузить список чатов."; }
-  if (validUid(query.get("uid"))) loadHistory(query.get("uid"));
+  if (validUid(uid)) loadHistory(uid);
 }
 
 chat.onchange = () => {

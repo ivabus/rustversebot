@@ -9,8 +9,8 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use nanoka::types::{BossSeasonDetail, SeasonDetail};
-use rustverse::models::zzz::{ZZZDeadlyAssault, ZZZShiyuDefense};
+use nanoka::types::{BossSeasonDetail, EndgameType, SeasonDetail};
+use rustverse::models::zzz::{ZZZDeadlyAssault, ZZZDeadlyAssaultRoom, ZZZShiyuDefense};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{fs, process::Command};
@@ -293,6 +293,38 @@ pub async fn top_da(data: &TopDA) -> anyhow::Result<Vec<u8>> {
 pub async fn top_shiyu(data: &TopShiyu) -> anyhow::Result<Vec<u8>> {
     render(Template::TopShiyu, &serde_json::to_value(data)?, None).await
 }
+
+/// Check the room lookups and numeric fields used by individual_da.typ.
+pub fn can_render_da(data: &ZZZDeadlyAssault) -> bool {
+    let room_ready = |room: &ZZZDeadlyAssaultRoom| {
+        !room.boss.is_empty() && room.buffer.first().is_some_and(|b| b.description.is_some())
+    };
+    data.has_data != Some(false)
+        && data.total_score.is_some()
+        && data.rank_percent.is_some()
+        && data.list.iter().all(room_ready)
+        && (!data.has_hard
+            || (data.hard_rank_percent.is_some() && data.hard_list.first().is_some_and(room_ready)))
+}
+
+/// Only request a season from Nanoka when the player snapshot can supply the card.
+pub fn shiyu_card_season(data: &ZZZShiyuDefense) -> Option<u64> {
+    let id = u64::try_from(data.zone_id?).ok()?;
+    let brief = data.brief.as_ref()?;
+    brief.score?;
+    brief.rank_percent?;
+    let layer = data
+        .layers
+        .get("fitfh_layer_detail")
+        .or_else(|| data.layers.get("fifth_layer_detail"))?;
+    (EndgameType::from_id(id) == Some(EndgameType::ShiyuDefence)
+        && layer
+            .layer_challenge_info_list
+            .iter()
+            .all(|room| room.layer_id.is_some_and(|id| id > 0)))
+    .then_some(id)
+}
+
 pub async fn da(data: &ZZZDeadlyAssault) -> anyhow::Result<Vec<u8>> {
     render(Template::Da, &serde_json::to_value(data)?, None).await
 }
@@ -307,6 +339,9 @@ pub async fn shiyu(
     );
     let mut input = serde_json::to_value(data)?;
     input["nick_name"] = nickname.into();
+    if input.get("fitfh_layer_detail").is_none() {
+        input["fitfh_layer_detail"] = input["fifth_layer_detail"].take();
+    }
     render(
         Template::Shiyu,
         &input,
@@ -382,7 +417,10 @@ mod tests {
             ),
             (
                 Template::TopShiyu,
-                json!({"top": [{"nickname": "Player", "score": 50000, "rating": "S+"}]}),
+                json!({"top": [
+                    {"nickname": "Player", "score": 50000, "rating": "S+"},
+                    {"nickname": "Без оценки", "score": 32000, "rating": ""}
+                ]}),
             ),
             (
                 Template::Da,

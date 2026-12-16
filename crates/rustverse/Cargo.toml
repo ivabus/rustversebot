@@ -17,3 +17,6 @@ thiserror = "2"
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "5"
 open = "5"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

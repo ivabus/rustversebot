@@ -18,12 +18,17 @@ use crate::kit::ToolSpec;
 
 const MAX_SEASON_REQUESTS: usize = 8;
 
-pub(crate) fn definitions() -> [ToolSpec; 3] {
+pub(crate) fn definitions() -> [ToolSpec; 4] {
     let mode = json!({"type":"string","enum":["shiyu_defense","deadly_assault"]});
     let offset = json!({"type":["integer","null"],"minimum":0,"description":"Start with null. Continue with next_offset."});
-    let version = crate::kit::version_parameter();
+    let version = json!({"type":["string","null"],"description":"Exact version from list_nanoka_versions (X.Y or X.Y.Z+N), exact GachaBase revision, 'release' for live endgame or 'beta' for the newest GachaBase beta. Null reuses the pinned version or defaults to the newest. Reuse the returned version for later pages."});
     let detail = json!({"type":"object","additionalProperties":false,"properties":{"mode":mode,"version":version,"season":{"type":"string","description":"current, next, or a five/six-digit season ID"},"offset":offset,"selector":{"type":["string","null"],"description":"Null for the full page, or an exact /zones/... JSON pointer."}},"required":["mode","season","offset","selector","version"]});
     [
+        ToolSpec {
+            name: "list_nanoka_versions",
+            description: "Find available Nanoka season snapshots by version (null for all, 3.x, 3.5 or 3.5.1). Entries are ordered by version and build number, ascending. Follow next_offset. Pass entries[].version directly to season tools. live and latest refer to the whole manifest. Nanoka does not label beta/creator branches or provide build dates.",
+            parameters: json!({"type":"object","additionalProperties":false,"properties":{"version":{"type":["string","null"]},"offset":offset},"required":["version","offset"]}),
+        },
         ToolSpec {
             name: "list_endgame_seasons",
             description: "Browse Nanoka's season calendar. Current and upcoming seasons first, then past rotations. Each result identifies the mode, ID, schedule status and official Moscow dates. A preview has no confirmed dates.",
@@ -144,14 +149,58 @@ impl SeasonTools {
         }
     }
 
+    async fn manifest(&mut self) -> Result<&GameManifest> {
+        if self.manifest.is_none() {
+            self.manifest = Some(self.client.manifest().await?);
+        }
+        Ok(self.manifest.as_ref().unwrap())
+    }
+
+    pub(crate) async fn versions(&mut self, args: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query {
+            version: Option<String>,
+            offset: Option<usize>,
+        }
+        let query: Query = serde_json::from_value(args)?;
+        let parts = crate::gachabase::version_parts(query.version.as_deref())?;
+        let manifest = self.manifest().await?;
+        let mut builds: Vec<_> = manifest
+            .available
+            .iter()
+            .chain(&manifest.live)
+            .chain([&manifest.latest])
+            .filter(|v| {
+                v.split(['.', '+'])
+                    .take(parts.len())
+                    .eq(parts.iter().copied())
+            })
+            .collect();
+        builds.sort_by_cached_key(|v| {
+            let numbers: Vec<_> = v.split(['.', '+']).map(|n| n.parse::<u64>().ok()).collect();
+            (numbers, *v)
+        });
+        builds.dedup();
+        let offset = query.offset.unwrap_or_default();
+        let total = builds.len();
+        ensure!(offset <= total, "Offset exceeds timeline length {total}");
+        let end = (offset + 24).min(total);
+        let entries: Vec<_> = builds[offset..end]
+            .iter()
+            .map(|v| json!({"version":v}))
+            .collect();
+        Ok(
+            json!({"live":manifest.live,"latest":manifest.latest,"entries":entries,
+            "total":total,"next_offset":(end < total).then_some(end)}),
+        )
+    }
+
     pub(crate) async fn snapshot(
         &mut self,
         requested: Option<&str>,
     ) -> Result<(String, &mut SeasonSnapshot)> {
-        if self.manifest.is_none() {
-            self.manifest = Some(self.client.manifest().await?);
-        }
-        let manifest = self.manifest.as_ref().unwrap();
+        let manifest = self.manifest().await?;
         let version = match requested {
             None => &manifest.latest,
             Some("release") => manifest
@@ -172,11 +221,12 @@ impl SeasonTools {
                 || manifest.live.as_ref() == Some(&build),
             "Nanoka has no snapshot for {version} ({build})"
         );
+        let version = version.to_owned();
         let snapshot = self
             .snapshots
             .entry(build.clone())
             .or_insert_with(|| SeasonSnapshot::new(self.client.clone(), build));
-        Ok((version.to_owned(), snapshot))
+        Ok((version, snapshot))
     }
 
     #[cfg(test)]
@@ -431,6 +481,26 @@ impl SeasonSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn nanoka_history_pages_hotfixes_in_numeric_order() {
+        let mut tools = SeasonTools::new(NanokaClient::new());
+        tools.manifest = Some(GameManifest {
+            live: Some("3.4".into()),
+            latest: "3.5.1+25".into(),
+            available: (1..=24).rev().map(|n| format!("3.5.1+{n}")).collect(),
+        });
+        let first = tools.versions(json!({"version":"3.5.1"})).await.unwrap();
+        assert_eq!(first["total"], 25);
+        assert_eq!(first["entries"][1]["version"], "3.5.1+2");
+        assert_eq!(first["next_offset"], 24);
+        let last = tools
+            .versions(json!({"version":"3.5.1","offset":first["next_offset"]}))
+            .await
+            .unwrap();
+        assert_eq!(last["entries"], json!([{"version":"3.5.1+25"}]));
+        assert!(last["next_offset"].is_null());
+    }
 
     #[tokio::test]
     async fn exact_followups_survive_a_rotation_and_preview_dates_stay_unconfirmed() {

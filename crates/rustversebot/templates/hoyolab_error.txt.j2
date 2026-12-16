@@ -1,0 +1,11 @@
+{% if kind == "api" %}HoYoLAB отклонил запрос (код {{ code }}).
+{%- elif kind == "invalid_uid" %}Не удалось определить игровой сервер. Проверьте UID.
+{%- elif kind == "invalid_cookie" %}Проверьте формат и наличие полей ltuid_v2, ltoken_v2 и ltmid_v2.
+{%- elif kind == "status" %}HoYoLAB вернул ошибку HTTP {{ code }}.
+{%- elif kind == "timeout" %}Истекло время ожидания ответа HoYoLAB. Попробуйте позже.
+{%- elif kind == "network" %}Не удалось связаться с HoYoLAB. Попробуйте позже.
+{%- elif kind == "auth" %}HoYoLAB отклонил авторизацию. Администратору нужно обновить cookie.
+{%- elif kind == "private" %}Статистика игрока недоступна.
+{%- elif kind == "decode" %}Не удалось прочитать ответ HoYoLAB.
+{%- else %}Не удалось получить данные HoYoLAB. Попробуйте позже.
+{%- endif %}

@@ -1,11 +1,13 @@
 use anyhow::Context;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use rustverse::error::HoyoverseError;
 use std::sync::Arc;
 use std::time::Duration;
 use teloxide::{prelude::*, types::InputFile};
 
 use crate::BotState;
 use crate::bot_templates::BotTemplateSender;
+use crate::db::Db;
 use crate::handlers;
 use crate::season_time::{EUROPE_SERVER, WALL_TIME, moscow_date, moscow_time, parse_europe_time};
 
@@ -302,36 +304,103 @@ async fn check_announcements(bot: &Bot, state: &BotState, settings: &SchedulerSe
     }
 }
 
-/// Fetch endgame data for all registered users.
-/// Return the success count and the error count.
-pub async fn fetch_all_users(cookie: &str, state: &BotState) -> anyhow::Result<(usize, usize)> {
-    let client = rustverse::client::zzz::ZZZClient::from_cookie_string(cookie)?;
-    let users = state.db.get_all_users().await?;
+#[derive(Debug)]
+pub enum FetchOutcome {
+    Complete,
+    Partial {
+        missing: &'static str,
+        error: Option<HoyoverseError>,
+    },
+    NotPublic,
+    NoResults,
+}
 
-    let mut ok_count = 0;
-    let mut err_count = 0;
-
-    for user in &users {
-        match fetch_one_inner(&client, &user.uid, Some(user), state).await {
-            Ok(true) => ok_count += 1,
-            Ok(false) => {}
-            Err(_) => err_count += 1,
+fn fetch_outcome(
+    da: Result<bool, HoyoverseError>,
+    shiyu: Result<bool, HoyoverseError>,
+) -> Result<FetchOutcome, HoyoverseError> {
+    match (da, shiyu) {
+        (Ok(true), Ok(true)) => Ok(FetchOutcome::Complete),
+        (Ok(true), other) => Ok(FetchOutcome::Partial {
+            missing: "shiyu_defense",
+            error: other.err(),
+        }),
+        (other, Ok(true)) => Ok(FetchOutcome::Partial {
+            missing: "deadly_assault",
+            error: other.err(),
+        }),
+        (da, shiyu) => {
+            // A private or empty response from one mode must not mask a failure in the other.
+            let mut outcome = FetchOutcome::NoResults;
+            for error in [da, shiyu].into_iter().filter_map(Result::err) {
+                match error {
+                    HoyoverseError::DataNotPublic => outcome = FetchOutcome::NotPublic,
+                    other => return Err(other),
+                }
+            }
+            Ok(outcome)
         }
+    }
+}
+
+#[derive(Default)]
+pub struct FetchSummary {
+    pub complete: usize,
+    pub partial: usize,
+    pub not_public: usize,
+    pub no_results: usize,
+    pub failed: usize,
+    pub first_error: Option<anyhow::Error>,
+}
+
+impl FetchSummary {
+    fn record(&mut self, result: anyhow::Result<FetchOutcome>) {
+        match result {
+            Ok(FetchOutcome::Complete) => self.complete += 1,
+            Ok(FetchOutcome::Partial { error, .. }) => {
+                self.partial += 1;
+                if let Some(error) = error
+                    && !matches!(error, HoyoverseError::DataNotPublic)
+                {
+                    self.first_error.get_or_insert_with(|| error.into());
+                }
+            }
+            Ok(FetchOutcome::NotPublic) => self.not_public += 1,
+            Ok(FetchOutcome::NoResults) => self.no_results += 1,
+            Err(error) => {
+                self.failed += 1;
+                self.first_error.get_or_insert(error);
+            }
+        }
+    }
+}
+
+/// Count each registration once, even if only one mode succeeded.
+pub async fn fetch_all_users(cookie: &str, db: &Db) -> anyhow::Result<FetchSummary> {
+    let client = rustverse::client::zzz::ZZZClient::from_cookie_string(cookie)?;
+    let users = db.get_all_users().await?;
+
+    let mut summary = FetchSummary::default();
+    for user in &users {
+        summary.record(fetch_one_inner(&client, &user.uid, Some(user), db).await);
     }
 
     log::info!(
-        "Fetched {} users ({} ok, {} errors)",
+        "Fetched {} registrations ({} complete, {} partial, {} unavailable, {} empty, {} failed)",
         users.len(),
-        ok_count,
-        err_count
+        summary.complete,
+        summary.partial,
+        summary.not_public,
+        summary.no_results,
+        summary.failed
     );
-    Ok((ok_count, err_count))
+    Ok(summary)
 }
 
-/// Fetch both modes for a registered or unregistered UID. Return whether a snapshot was stored.
-pub async fn fetch_single_user(cookie: &str, uid: &str, state: &BotState) -> anyhow::Result<bool> {
+/// Fetch both modes for a registered or unregistered UID.
+pub async fn fetch_single_user(cookie: &str, uid: &str, db: &Db) -> anyhow::Result<FetchOutcome> {
     let client = rustverse::client::zzz::ZZZClient::from_cookie_string(cookie)?;
-    fetch_one_inner(&client, uid, None, state).await
+    fetch_one_inner(&client, uid, None, db).await
 }
 
 #[tracing::instrument(target = "rustverse::bot", name = "player.fetch", skip_all, err)]
@@ -339,11 +408,9 @@ async fn fetch_one_inner(
     client: &rustverse::client::zzz::ZZZClient,
     uid: &str,
     registration: Option<&crate::db::UserRow>,
-    state: &BotState,
-) -> anyhow::Result<bool> {
-    let mut any_stored = false;
-
-    match retry_hoyolab(|| client.get_deadly_assault(uid, None, "1")).await {
+    db: &Db,
+) -> anyhow::Result<FetchOutcome> {
+    let da = match retry_hoyolab(|| client.get_deadly_assault(uid, None, "1")).await {
         Ok(data) => {
             let season_start = data
                 .start_time
@@ -358,43 +425,34 @@ async fn fetch_one_inner(
             let total_score = data.total_score.unwrap_or(0);
             let json = serde_json::to_string(&data).context("failed to serialize DA result")?;
 
-            if data.has_data.unwrap_or(false) || total_score > 0 {
-                state
-                    .db
-                    .insert_result(
-                        uid,
-                        "deadly_assault",
-                        &season_start,
-                        &season_end,
-                        total_score,
-                        &json,
-                    )
-                    .await?;
-                any_stored = true;
-
+            let has_result = data.has_data.unwrap_or(false) || total_score > 0;
+            if has_result {
+                db.insert_result(
+                    uid,
+                    "deadly_assault",
+                    &season_start,
+                    &season_end,
+                    total_score,
+                    &json,
+                )
+                .await?;
                 if let Some(ref nick) = data.nick_name
                     && !nick.is_empty()
                     && let Some(user) = registration
                     && user.nickname.is_none()
                 {
-                    state
-                        .db
-                        .add_user(user.chat_id, user.telegram_user_id, uid, Some(nick))
+                    db.add_user(user.chat_id, user.telegram_user_id, uid, Some(nick))
                         .await?;
                 }
             }
+            Ok(has_result)
         }
-        Err(rustverse::error::HoyoverseError::DataNotPublic) => {
-            log::debug!("DA data not public for {uid}");
-        }
-        Err(e) => {
-            log::debug!("DA fetch failed for {uid}: {e}");
-        }
-    }
+        Err(error) => Err(error),
+    };
 
     tokio::time::sleep(SchedulerSettings::from_env().request_spacing).await;
 
-    match retry_hoyolab(|| client.get_shiyu_defense(uid, None, "1")).await {
+    let shiyu = match retry_hoyolab(|| client.get_shiyu_defense(uid, None, "1")).await {
         Ok(data) => {
             let season_start = data
                 .hadal_begin_time
@@ -406,37 +464,35 @@ async fn fetch_one_inner(
                 .as_ref()
                 .map(|t| t.to_string())
                 .unwrap_or_default();
-            let total_score = data.brief.as_ref().and_then(|b| b.score).unwrap_or(0);
-            let json = serde_json::to_string(&data).context("failed to serialize SD result")?;
-
-            if !season_start.is_empty() {
-                state
-                    .db
-                    .insert_result(
-                        uid,
-                        "shiyu_defense",
-                        &season_start,
-                        &season_end,
-                        total_score,
-                        &json,
-                    )
-                    .await?;
-                any_stored = true;
+            let score = data.brief.as_ref().and_then(|b| b.score);
+            if let Some(total_score) = score
+                && !season_start.is_empty()
+            {
+                let json = serde_json::to_string(&data).context("failed to serialize SD result")?;
+                db.insert_result(
+                    uid,
+                    "shiyu_defense",
+                    &season_start,
+                    &season_end,
+                    total_score,
+                    &json,
+                )
+                .await?;
             }
+            Ok(score.is_some() && !season_start.is_empty())
         }
-        Err(rustverse::error::HoyoverseError::DataNotPublic) => {
-            log::debug!("SD data not public for {uid}");
-        }
-        Err(e) => {
-            log::debug!("SD fetch failed for {uid}: {e}");
-        }
+        Err(error) => Err(error),
+    };
+
+    let outcome = fetch_outcome(da, shiyu)?;
+    if matches!(
+        outcome,
+        FetchOutcome::Complete | FetchOutcome::Partial { .. }
+    ) {
+        cache_avatar_names(client, uid, db).await;
     }
 
-    if any_stored {
-        let _ = cache_avatar_names(client, uid, state).await;
-    }
-
-    Ok(any_stored)
+    Ok(outcome)
 }
 
 async fn retry_hoyolab<T, F, Fut>(mut request: F) -> Result<T, rustverse::error::HoyoverseError>
@@ -460,11 +516,7 @@ where
     }
 }
 
-async fn cache_avatar_names(
-    client: &rustverse::client::zzz::ZZZClient,
-    uid: &str,
-    state: &BotState,
-) {
+async fn cache_avatar_names(client: &rustverse::client::zzz::ZZZClient, uid: &str, db: &Db) {
     match client.get_avatar_list(uid, None).await {
         Ok(list) => {
             let names: Vec<(i64, &str)> = list
@@ -472,7 +524,7 @@ async fn cache_avatar_names(
                 .iter()
                 .map(|a| (a.id, a.name_mi18n.as_str()))
                 .collect();
-            if let Err(e) = state.db.cache_avatars(uid, &names).await {
+            if let Err(e) = db.cache_avatars(uid, &names).await {
                 log::debug!("Failed to cache avatars for {uid}: {e}");
             }
         }
@@ -496,7 +548,7 @@ async fn fetch_all_bg(state: &Arc<BotState>) -> anyhow::Result<()> {
             return Ok(());
         }
     };
-    let _ = fetch_all_users(&cookie, state).await?;
+    fetch_all_users(&cookie, &state.db).await?;
     Ok(())
 }
 
@@ -758,7 +810,98 @@ async fn check_checkpoints(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Db;
+
+    #[tokio::test(start_paused = true)]
+    async fn unknown_server_is_a_failure_for_single_and_bulk_refetch() {
+        let db = Db::new_test().await.unwrap();
+        let uid = "990000001";
+        assert!(rustverse::client::server::detect_server(uid).is_none());
+        db.add_user(-44, 1, uid, None).await.unwrap();
+        let cookie = "ltuid_v2=1; ltoken_v2=test; ltmid_v2=2";
+        let error = fetch_single_user(cookie, uid, &db).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<HoyoverseError>(),
+            Some(HoyoverseError::InvalidUid)
+        ));
+        let summary = fetch_all_users(cookie, &db).await.unwrap();
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.not_public, 0);
+        assert_eq!(summary.no_results, 0);
+        assert!(matches!(
+            summary
+                .first_error
+                .unwrap()
+                .downcast_ref::<HoyoverseError>(),
+            Some(HoyoverseError::InvalidUid)
+        ));
+    }
+
+    #[test]
+    fn refetch_preserves_failures_even_if_the_other_mode_is_private_or_empty() {
+        use HoyoverseError::{Auth, DataNotPublic, HttpStatus, InvalidUid};
+        assert!(matches!(
+            fetch_outcome(Err(InvalidUid), Err(InvalidUid)),
+            Err(InvalidUid)
+        ));
+        assert!(matches!(
+            fetch_outcome(Err(DataNotPublic), Err(Auth)),
+            Err(Auth)
+        ));
+        assert!(matches!(
+            fetch_outcome(Err(HttpStatus(503)), Ok(false)),
+            Err(HttpStatus(503))
+        ));
+        assert!(matches!(
+            fetch_outcome(Ok(false), Err(DataNotPublic)),
+            Ok(FetchOutcome::NotPublic)
+        ));
+        assert!(matches!(
+            fetch_outcome(Ok(false), Ok(false)),
+            Ok(FetchOutcome::NoResults)
+        ));
+        assert!(matches!(
+            fetch_outcome(Ok(true), Err(HttpStatus(429))),
+            Ok(FetchOutcome::Partial {
+                missing: "shiyu_defense",
+                error: Some(HttpStatus(429))
+            })
+        ));
+        assert!(matches!(
+            fetch_outcome(Ok(false), Ok(true)),
+            Ok(FetchOutcome::Partial {
+                missing: "deadly_assault",
+                error: None
+            })
+        ));
+    }
+
+    #[test]
+    fn refetch_summary_counts_each_registration_once_and_keeps_the_first_failure() {
+        use HoyoverseError::{Auth, DataNotPublic, HttpStatus};
+        let mut summary = FetchSummary::default();
+        for result in [
+            fetch_outcome(Ok(true), Ok(true)),
+            fetch_outcome(Err(DataNotPublic), Ok(true)),
+            fetch_outcome(Ok(true), Err(HttpStatus(503))),
+            fetch_outcome(Err(Auth), Err(Auth)),
+            fetch_outcome(Err(DataNotPublic), Err(DataNotPublic)),
+            fetch_outcome(Ok(false), Ok(false)),
+        ] {
+            summary.record(result.map_err(Into::into));
+        }
+        assert_eq!(summary.complete, 1);
+        assert_eq!(summary.partial, 2);
+        assert_eq!(summary.not_public, 1);
+        assert_eq!(summary.no_results, 1);
+        assert_eq!(summary.failed, 1);
+        assert!(matches!(
+            summary
+                .first_error
+                .unwrap()
+                .downcast_ref::<HoyoverseError>(),
+            Some(HttpStatus(503))
+        ));
+    }
 
     fn utc(value: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(value).unwrap().to_utc()
