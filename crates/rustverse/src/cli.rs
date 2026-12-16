@@ -51,7 +51,7 @@ fn fmt_agent(av: &ZZZAvatar) -> String {
 #[command(name = "rustverse", about = "HoYoverse API CLI client (ZZZ PoC)")]
 pub struct Cli {
     /// Cookie header string. The `login` command does not require this value.
-    #[arg(short = 'c', long, env = "HOYO_COOKIE")]
+    #[arg(short = 'c', long, env = "HOYO_COOKIE", hide_env_values = true)]
     pub cookie: Option<String>,
 
     /// Print the parsed game data as JSON for commands that support JSON output.
@@ -135,7 +135,7 @@ pub enum Command {
     /// Save cookies to a file and verify them.
     Login {
         /// HoYoLAB cookie string: "ltoken_v2=...; ltuid_v2=...; ltmid_v2=..."
-        #[arg(short = 'c', long, env = "HOYO_COOKIE")]
+        #[arg(short = 'c', long, env = "HOYO_COOKIE", hide_env_values = true)]
         cookie: Option<String>,
         /// Open a browser for manual login.
         #[arg(short, long)]
@@ -608,12 +608,20 @@ fn load_saved_cookie() -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-fn save_cookie(cookie: &str) -> Result<()> {
-    let path = cookie_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+fn save_cookie(path: &std::path::Path, cookie: &str) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().context("Missing cookie directory")?;
+    std::fs::create_dir_all(parent)?;
+    // Replace old world-readable files atomically, without writing through symlinks.
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    std::fs::write(&path, cookie)?;
+    file.write_all(cookie.as_bytes())?;
+    file.persist(path)?;
     eprintln!("Cookies saved to {}", path.display());
     Ok(())
 }
@@ -663,7 +671,41 @@ async fn cmd_login(cookie: Option<String>, open_browser: bool) -> Result<()> {
         }
     }
 
-    save_cookie(&cookie_str)?;
+    save_cookie(&cookie_path(), &cookie_str)?;
     eprintln!("\nCookies saved. Run: rustverse games");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cookie_arguments_hide_environment_values() {
+        let cli = Cli::command();
+        for cmd in [&cli, cli.find_subcommand("login").unwrap()] {
+            let cookie = cmd
+                .get_arguments()
+                .find(|arg| arg.get_id() == "cookie")
+                .unwrap();
+            assert!(cookie.is_hide_env_values_set());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cookie_replacement_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cookies.txt");
+        save_cookie(&path, "first").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_cookie(&path, "second").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "second");
+    }
 }

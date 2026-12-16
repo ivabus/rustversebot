@@ -211,7 +211,7 @@ pub async fn compare_revisions(client: &Client, prev: &str, cur: &str) -> Result
         };
         if status == "updated" {
             let (_, en, cn) = report_snapshots(client, &revision, &agent).await?;
-            agent.assets_changed = en.prev["agent"]["assets"] != en.cur["agent"]["assets"];
+            agent.assets_changed = endpoint_assets_changed(&en);
             if ![en, cn].into_iter().any(agent_data_changed) {
                 continue;
             }
@@ -219,6 +219,12 @@ pub async fn compare_revisions(client: &Client, prev: &str, cur: &str) -> Result
         revision.agents.push(agent);
     }
     Ok(revision)
+}
+
+fn endpoint_assets_changed(snapshots: &Snapshots) -> bool {
+    !snapshots.prev.is_null()
+        && !snapshots.cur.is_null()
+        && snapshots.prev["agent"]["assets"] != snapshots.cur["agent"]["assets"]
 }
 
 fn agent_data_changed(mut snapshots: Snapshots) -> bool {
@@ -335,18 +341,16 @@ pub fn comparison_range(rows: &[Revision]) -> Result<Revision> {
                 "updated" => (true, true),
                 other => bail!("Unknown agent change {other}"),
             };
-            let entry =
-                agents
-                    .entry(agent.id)
-                    .or_insert((present_before, present_after, false, agent));
+            let entry = agents
+                .entry(agent.id)
+                .or_insert((present_before, present_after, agent));
             entry.1 = present_after;
-            entry.2 |= agent.assets_changed;
-            entry.3 = agent;
+            entry.2 = agent;
         }
     }
     let agents = agents
         .into_values()
-        .filter_map(|(before, after, assets_changed, last)| {
+        .filter_map(|(before, after, last)| {
             let status = match (before, after) {
                 (false, false) => return None,
                 (true, true) => "updated",
@@ -355,7 +359,9 @@ pub fn comparison_range(rows: &[Revision]) -> Result<Revision> {
             };
             Some(AgentChange {
                 status: status.into(),
-                assets_changed,
+                // Intermediate updates may cancel out. For a range the report
+                // checks the endpoint snapshots it already fetches below.
+                assets_changed: rows.len() == 1 && last.assets_changed,
                 ..last.clone()
             })
         })
@@ -497,11 +503,11 @@ pub async fn revision_report(
         let mut members = Vec::new();
         for member in agent.changed_members() {
             let (page, en, cn) = report_snapshots(client, revision, member).await?;
+            if member.assets_changed || endpoint_assets_changed(&en) {
+                assets.push(member.name.as_str());
+            }
             if let Some(input) = tools.report_input(&page, en, cn)? {
                 members.push(format!("{} (ID {})\n{input}", member.name, member.id));
-            }
-            if member.assets_changed {
-                assets.push(member.name.as_str());
             }
         }
         if !members.is_empty() {
@@ -620,6 +626,29 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn intermediate_resource_updates_do_not_override_endpoint_snapshots() {
+        let step = |previous: &str, current: &str| Revision {
+            previous: previous.into(),
+            current: current.into(),
+            agents: vec![AgentChange {
+                assets_changed: true,
+                ..agent(1, "updated")
+            }],
+        };
+        let rows = [step("a", "b"), step("b", "c")];
+        assert!(comparison_range(&rows[..1]).unwrap().agents[0].assets_changed);
+        assert!(!comparison_range(&rows).unwrap().agents[0].assets_changed);
+        let before = json!({"agent":{"assets":["old"]}});
+        let mut snapshots = Snapshots {
+            prev: before.clone(),
+            cur: before,
+        };
+        assert!(!endpoint_assets_changed(&snapshots));
+        snapshots.cur["agent"]["assets"] = json!(["new"]);
+        assert!(endpoint_assets_changed(&snapshots));
     }
 
     #[test]

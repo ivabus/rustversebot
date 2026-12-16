@@ -5,7 +5,7 @@ use anyhow::{Context, bail};
 use serde::Serialize;
 use teloxide::{
     prelude::*,
-    types::{InlineKeyboardMarkup, InputFile, Message, ParseMode},
+    types::{InlineKeyboardMarkup, InputFile, InputMedia, InputMediaPhoto, Message, ParseMode},
 };
 
 /// Telegram's documented text and media-caption limits.
@@ -129,6 +129,51 @@ impl<'a> BotTemplateSender<'a> {
     ) -> anyhow::Result<Message> {
         send_photo_with_rendered(self.bot, chat_id, photo, rendered).await
     }
+
+    pub async fn send_season_cards(
+        &self,
+        chat: ChatId,
+        photos: &[InputFile],
+        caption: Option<&RenderedTemplate>,
+    ) -> anyhow::Result<()> {
+        if let [photo] = photos {
+            if let Some(caption) = caption {
+                self.send_photo_with_rendered(chat, photo.clone(), caption.clone())
+                    .await?;
+            } else {
+                self.bot.send_photo(chat, photo.clone()).traced().await?;
+            }
+        } else {
+            let media = season_album(photos, caption)?;
+            let sent = self.bot.send_media_group(chat, media).traced().await?;
+            anyhow::ensure!(
+                sent.len() == photos.len(),
+                "Telegram confirmed an incomplete season album"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn season_album(
+    photos: &[InputFile],
+    caption: Option<&RenderedTemplate>,
+) -> anyhow::Result<Vec<InputMedia>> {
+    anyhow::ensure!(
+        (2..=10).contains(&photos.len()),
+        "invalid season album size"
+    );
+    let mut media = photos
+        .iter()
+        .cloned()
+        .map(InputMediaPhoto::new)
+        .collect::<Vec<_>>();
+    if let Some(caption) = caption {
+        validate_length("season album", &caption.text, CAPTION_LIMIT, "caption")?;
+        media[0].caption = Some(caption.text.clone());
+        media[0].parse_mode = caption.parse_mode();
+    }
+    Ok(media.into_iter().map(InputMedia::Photo).collect())
 }
 
 pub async fn send_rendered_message(
@@ -237,9 +282,61 @@ fn validate_length(
 
 #[cfg(test)]
 mod tests {
-    use super::{RenderedTemplate, selected_parse_mode, validate_length};
+    use super::{RenderedTemplate, season_album, selected_parse_mode, validate_length};
     use crate::templates::TemplateFormat;
-    use teloxide::types::ParseMode;
+    use teloxide::types::{InputFile, InputMedia, ParseMode};
+
+    #[test]
+    fn season_albums_only_caption_the_first_photo() {
+        let templates = crate::templates::TemplateEngine::new().unwrap();
+        let pair = templates
+            .render(
+                "endgame_pair",
+                &serde_json::json!({
+                    "position":"Следующий сезон", "deadly":"<preview>", "shiyu":"2026-12-18"
+                }),
+            )
+            .unwrap();
+        assert_eq!(pair.text.lines().count(), 2);
+        assert!(pair.text.contains("&lt;preview&gt;"));
+        let announcement = templates
+            .render(
+                "deadly_info_announcement",
+                &serde_json::json!({
+                    "season_id":690521,"starts_at":"18.12.2026 06:00 МСК"
+                }),
+            )
+            .unwrap();
+        let shiyu = templates
+            .render(
+                "shiyu_info_announcement",
+                &serde_json::json!({
+                    "season_id":62063,"starts_at":"11.12.2026 06:00 МСК"
+                }),
+            )
+            .unwrap();
+        for (len, caption) in [
+            (8, Some(&pair)),
+            (10, Some(&pair)),
+            (5, Some(&announcement)),
+            (3, Some(&shiyu)),
+            (3, None),
+        ] {
+            let photos: Vec<_> = (0..len).map(|i| InputFile::memory(vec![i])).collect();
+            let album = season_album(&photos, caption).unwrap();
+            assert_eq!(album.len(), photos.len());
+            for (i, item) in album.iter().enumerate() {
+                let InputMedia::Photo(photo) = item else {
+                    panic!("expected photo")
+                };
+                let expected = caption.filter(|_| i == 0);
+                assert_eq!(photo.caption.as_ref(), expected.map(|c| &c.text));
+                assert_eq!(photo.parse_mode, expected.map(|_| ParseMode::Html));
+            }
+        }
+        assert!(season_album(&[], None).is_err());
+        assert!(season_album(&vec![InputFile::memory(vec![1]); 11], None).is_err());
+    }
 
     #[test]
     fn applies_html_mode_only_to_html_templates() {

@@ -47,6 +47,16 @@ impl Drop for Registration {
 }
 
 impl Prompts {
+    // A draft has no message ID. The original question is the only reply target for /stop.
+    pub(crate) fn needs_question(&self, address: MessageAddress) -> bool {
+        self.0.lock().unwrap().values().any(|entry| {
+            entry.address.chat == address.chat
+                && entry.address.thread == address.thread
+                && entry.address.message_id == address.message_id
+                && matches!(entry.target, LiveMessage::Draft)
+        })
+    }
+
     pub(super) fn register(
         &self,
         address: MessageAddress,
@@ -205,6 +215,25 @@ mod tests {
             thread: Some(ThreadId(MessageId(thread))),
             message_id: MessageId(message),
         }
+    }
+
+    #[test]
+    fn two_private_drafts_keep_both_reply_targets() {
+        let prompts = Prompts::default();
+        let user = UserId(1);
+        let first = address(1, 7, 10);
+        let second = address(1, 7, 11);
+        let (a, _, _) = prompts.register(first, LiveMessage::Draft, user);
+        let (b, _, _) = prompts.register(second, LiveMessage::Draft, user);
+        assert!(prompts.needs_question(first) && prompts.needs_question(second));
+        assert_eq!(prompts.select(second, None, Some(user)), Err("multiple"));
+        assert_eq!(
+            prompts.select(second, Some(first.message_id), Some(user)),
+            Ok((a.id, user))
+        );
+        prompts.stop(a.id).unwrap();
+        assert!(!prompts.needs_question(first));
+        assert_eq!(prompts.select(second, None, Some(user)), Ok((b.id, user)));
     }
 
     #[test]

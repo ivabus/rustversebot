@@ -21,6 +21,9 @@ clap = { version = "4", features = ["derive"], optional = true }
 default = ["cli"]
 cli = ["clap"]
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [[bin]]
 name = "nanoka"
 required-features = ["cli"]

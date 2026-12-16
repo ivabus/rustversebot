@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use super::common::DateComponents;
 
@@ -71,7 +71,7 @@ pub struct ZZZShiyuDefense {
 
     /// All floor detail objects, keyed by name.
     #[serde(flatten)]
-    pub layers: HashMap<String, ZZZShiyuLayerDetail>,
+    pub layers: BTreeMap<String, ZZZShiyuLayerDetail>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

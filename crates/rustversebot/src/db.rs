@@ -7,7 +7,9 @@ use uuid::Uuid;
 mod admin;
 pub(crate) use admin::AiFeature;
 
-const SCHEMA_VERSION: i64 = 20;
+mod migrations;
+#[cfg(test)]
+use migrations::SCHEMA_VERSION;
 
 #[cfg_attr(test, derive(Default))]
 pub struct DeliveredTurn<'a> {
@@ -60,7 +62,9 @@ pub struct SeasonEvent {
 
 /// Async persistence backed by a local libSQL database.
 pub struct Db {
-    connection: Connection,
+    // libSQL clones share transaction state. Hold the lock through commit/rollback
+    // and through the last row of each query, including statements with RETURNING.
+    connection: tokio::sync::Mutex<Connection>,
 }
 
 impl Db {
@@ -87,318 +91,11 @@ impl Db {
 
     async fn from_database(database: Database) -> anyhow::Result<Self> {
         let connection = database.connect().context("opening libSQL connection")?;
-        let db = Self { connection };
+        let db = Self {
+            connection: tokio::sync::Mutex::new(connection),
+        };
         db.migrate().await?;
         Ok(db)
-    }
-
-    fn connection(&self) -> anyhow::Result<Connection> {
-        Ok(self.connection.clone())
-    }
-
-    async fn migrate(&self) -> anyhow::Result<()> {
-        let conn = self.connection()?;
-        let tx = conn.transaction().await.context("starting migration")?;
-        let mut rows = tx.query("PRAGMA user_version", ()).await?;
-        let version = rows.next().await?.map_or(Ok(0), |row| row.get(0))?;
-        drop(rows);
-        if version > SCHEMA_VERSION {
-            bail!(
-                "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
-            );
-        }
-        if version < 1 {
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS users (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL,
-                    telegram_user_id INTEGER NOT NULL, uid TEXT NOT NULL, nickname TEXT,
-                    registered_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(chat_id, uid));
-                 CREATE TABLE IF NOT EXISTS cookies (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, cookie_string TEXT NOT NULL,
-                    updated_at TEXT NOT NULL DEFAULT (datetime('now')));
-                 CREATE TABLE IF NOT EXISTS endgame_results (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL,
-                    endgame_type TEXT NOT NULL, season_start TEXT NOT NULL,
-                    season_end TEXT NOT NULL, total_score INTEGER NOT NULL DEFAULT 0,
-                    data_json TEXT NOT NULL, fetched_at TEXT NOT NULL DEFAULT (datetime('now')));
-                 CREATE INDEX IF NOT EXISTS idx_results_uid_type
-                    ON endgame_results(uid, endgame_type, season_start);
-                 CREATE TABLE IF NOT EXISTS avatar_cache (
-                    uid TEXT NOT NULL, avatar_id INTEGER NOT NULL, name TEXT NOT NULL,
-                    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-                    PRIMARY KEY (uid, avatar_id));
-                 PRAGMA user_version = 1;",
-            )
-            .await
-            .context("applying migration 1")?;
-        }
-        if version < 2 {
-            let mut rows = tx
-                .query(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master
-                     WHERE type='table' AND name='checkpoints_posted')",
-                    (),
-                )
-                .await?;
-            let legacy: i64 = rows
-                .next()
-                .await?
-                .context("legacy checkpoint existence query returned no row")?
-                .get(0)?;
-            drop(rows);
-            if legacy != 0 {
-                tx.execute_batch(
-                    "ALTER TABLE checkpoints_posted RENAME TO checkpoints_posted_legacy;
-                     CREATE TABLE checkpoints_posted (
-                       id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL,
-                       endgame_type TEXT NOT NULL, season_start TEXT NOT NULL,
-                       checkpoint TEXT NOT NULL, posted_at TEXT NOT NULL DEFAULT (datetime('now')),
-                       UNIQUE(chat_id,endgame_type,season_start,checkpoint));
-                     INSERT OR IGNORE INTO checkpoints_posted
-                       (chat_id,endgame_type,season_start,checkpoint,posted_at)
-                     SELECT chats.chat_id,old.endgame_type,old.season_start,old.checkpoint,old.posted_at
-                     FROM checkpoints_posted_legacy old
-                     CROSS JOIN (SELECT DISTINCT chat_id FROM users) chats;
-                     DROP TABLE checkpoints_posted_legacy;",
-                )
-                .await?;
-            } else {
-                tx.execute_batch(
-                    "CREATE TABLE checkpoints_posted (
-                       id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL,
-                       endgame_type TEXT NOT NULL, season_start TEXT NOT NULL,
-                       checkpoint TEXT NOT NULL, posted_at TEXT NOT NULL DEFAULT (datetime('now')),
-                       UNIQUE(chat_id,endgame_type,season_start,checkpoint));",
-                )
-                .await?;
-            }
-            tx.execute("PRAGMA user_version = 2", ()).await?;
-        }
-        if version < 3 {
-            tx.execute(
-                "DELETE FROM endgame_results WHERE id NOT IN (
-                   SELECT MIN(id) FROM endgame_results GROUP BY uid,endgame_type,season_start,
-                   season_end,total_score,data_json)",
-                (),
-            )
-            .await?;
-            tx.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_results_snapshot_unique
-                 ON endgame_results(uid,endgame_type,season_start,season_end,total_score,data_json)",
-                (),
-            )
-            .await?;
-            tx.execute("PRAGMA user_version = 3", ()).await?;
-        }
-        if version < 4 {
-            tx.execute_batch(
-                "CREATE TABLE season_announcements (
-                    chat_id INTEGER NOT NULL,
-                    event_kind TEXT NOT NULL,
-                    season_id TEXT NOT NULL,
-                    starts_at TEXT NOT NULL,
-                    posted_at TEXT NOT NULL DEFAULT (datetime('now')),
-                    PRIMARY KEY(chat_id,event_kind,season_id));
-                 PRAGMA user_version = 4;",
-            )
-            .await
-            .context("applying migration 4")?;
-        }
-        if version < 5 {
-            tx.execute_batch(
-                "CREATE TABLE season_events (
-                    endgame_type TEXT NOT NULL,
-                    season_id TEXT NOT NULL,
-                    starts_at TEXT NOT NULL,
-                    ends_at TEXT,
-                    name TEXT NOT NULL,
-                    observed_at TEXT NOT NULL DEFAULT (datetime('now')),
-                    PRIMARY KEY(endgame_type, season_id));
-                 CREATE INDEX idx_season_events_start
-                    ON season_events(endgame_type, starts_at);
-                 PRAGMA user_version = 5;",
-            )
-            .await
-            .context("applying migration 5")?;
-        }
-        if version < 6 {
-            tx.execute_batch(
-                "CREATE TABLE promo_chat_baselines (
-                    chat_id INTEGER PRIMARY KEY, codes_json TEXT NOT NULL);
-                 CREATE TABLE promo_announcements (
-                    chat_id INTEGER NOT NULL, code TEXT COLLATE NOCASE NOT NULL,
-                    posted_at TEXT NOT NULL DEFAULT (datetime('now')),
-                    PRIMARY KEY(chat_id, code));
-                 CREATE TRIGGER reset_promo_baseline AFTER DELETE ON users
-                 WHEN NOT EXISTS (SELECT 1 FROM users WHERE chat_id = OLD.chat_id)
-                 BEGIN
-                    DELETE FROM promo_chat_baselines WHERE chat_id = OLD.chat_id;
-                 END;
-                 PRAGMA user_version = 6;",
-            )
-            .await
-            .context("applying migration 6")?;
-        }
-        if version < 7 {
-            tx.execute_batch(
-                "CREATE TABLE beta_cursors(chat_id INTEGER PRIMARY KEY, revision TEXT NOT NULL);
-                 CREATE TABLE beta_deliveries(chat_id INTEGER NOT NULL, revision TEXT NOT NULL, agent INTEGER NOT NULL,
-                    PRIMARY KEY(chat_id, revision, agent));
-                 CREATE TABLE beta_reports(previous TEXT NOT NULL, current TEXT NOT NULL, agent INTEGER NOT NULL,
-                    report TEXT NOT NULL, PRIMARY KEY(previous,current,agent));
-                 CREATE TRIGGER reset_beta_cursor AFTER DELETE ON users
-                   WHEN NOT EXISTS (SELECT 1 FROM users WHERE chat_id=OLD.chat_id)
-                   BEGIN DELETE FROM beta_cursors WHERE chat_id=OLD.chat_id; END;
-                 PRAGMA user_version = 7;"
-            ).await.context("applying migration 7")?;
-        }
-        if version < 8 {
-            // Old rows do not identify the model or prompts used to generate them.
-            tx.execute_batch(
-                "ALTER TABLE beta_reports RENAME TO beta_reports_v7;
-                 CREATE TABLE beta_reports(previous TEXT NOT NULL, current TEXT NOT NULL, agent INTEGER NOT NULL,
-                    model TEXT NOT NULL, prompt_version TEXT NOT NULL, report TEXT NOT NULL,
-                    PRIMARY KEY(previous,current,agent,model,prompt_version));
-                 INSERT INTO beta_reports SELECT previous,current,agent,'','',report FROM beta_reports_v7;
-                 DROP TABLE beta_reports_v7;
-                 PRAGMA user_version = 8;"
-            ).await.context("applying migration 8")?;
-        }
-        if version < 9 {
-            tx.execute_batch(
-                "DROP TRIGGER reset_beta_cursor;
-                 CREATE TABLE revision_cursors(chat_id INTEGER NOT NULL, branch TEXT NOT NULL,
-                    revision TEXT NOT NULL, PRIMARY KEY(chat_id,branch));
-                 INSERT INTO revision_cursors SELECT chat_id,'beta',revision FROM beta_cursors;
-                 DROP TABLE beta_cursors;
-                 CREATE TRIGGER reset_revision_cursor AFTER DELETE ON users
-                   WHEN NOT EXISTS (SELECT 1 FROM users WHERE chat_id=OLD.chat_id)
-                   BEGIN DELETE FROM revision_cursors WHERE chat_id=OLD.chat_id; END;
-                 CREATE TABLE ai_cooldowns(user_id INTEGER PRIMARY KEY, until_unix INTEGER NOT NULL);
-                 PRAGMA user_version=9;"
-            ).await.context("applying migration 9")?;
-        }
-        if version < 10 {
-            tx.execute_batch(
-                "CREATE TABLE ai_bans(user_id INTEGER PRIMARY KEY);
-                 CREATE TABLE ai_requests(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
-                   username TEXT, full_name TEXT NOT NULL, command TEXT NOT NULL,
-                   decision TEXT NOT NULL, at_unix INTEGER NOT NULL DEFAULT (unixepoch()));
-                 CREATE INDEX ai_requests_user ON ai_requests(user_id,id);
-                 CREATE TRIGGER start_ai_cooldown AFTER INSERT ON ai_requests
-                 WHEN NEW.decision='allowed' BEGIN
-                   INSERT INTO ai_cooldowns VALUES(NEW.user_id, NEW.at_unix+60)
-                   ON CONFLICT(user_id) DO UPDATE SET until_unix=excluded.until_unix;
-                 END;
-                 PRAGMA user_version=10;",
-            )
-            .await
-            .context("applying migration 10")?;
-        }
-        if version < 11 {
-            tx.execute_batch(
-                "CREATE TABLE prompt_turns (
-                    chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, topic_id INTEGER,
-                    parent_id INTEGER, question TEXT NOT NULL, answer TEXT NOT NULL,
-                    expires_at INTEGER NOT NULL DEFAULT (unixepoch()+86400),
-                    PRIMARY KEY(chat_id,message_id));
-                 CREATE INDEX prompt_turns_expiry ON prompt_turns(expires_at);
-                 CREATE TABLE prompt_parts (
-                    chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, first_id INTEGER NOT NULL,
-                    PRIMARY KEY(chat_id,message_id));
-                 CREATE INDEX prompt_parts_first ON prompt_parts(chat_id,first_id);
-                 CREATE TRIGGER expire_prompt_parts AFTER DELETE ON prompt_turns BEGIN
-                    DELETE FROM prompt_parts WHERE chat_id=OLD.chat_id AND first_id=OLD.message_id;
-                 END;
-                 PRAGMA user_version=11;",
-            ).await.context("applying migration 11")?;
-        }
-        if version < 12 {
-            tx.execute_batch(
-                "CREATE TABLE ai_model (
-                id INTEGER PRIMARY KEY CHECK(id=1), setting TEXT NOT NULL);
-                PRAGMA user_version=12;",
-            )
-            .await
-            .context("applying migration 12")?;
-        }
-        if version < 13 {
-            tx.execute_batch(
-                "ALTER TABLE prompt_turns ADD COLUMN author INTEGER;
-                ALTER TABLE prompt_turns ADD COLUMN lookup_refs TEXT;
-                PRAGMA user_version=13;",
-            )
-            .await
-            .context("applying migration 13")?;
-        }
-        if version < 14 {
-            tx.execute_batch(
-                "CREATE TABLE chat_features (
-                    chat_id INTEGER PRIMARY KEY, prompt INTEGER NOT NULL DEFAULT 0,
-                    diff INTEGER NOT NULL DEFAULT 0, title TEXT);
-                 INSERT INTO chat_features(chat_id,prompt,diff) SELECT DISTINCT chat_id,1,1 FROM users;
-                 CREATE INDEX prompt_turns_parent ON prompt_turns(chat_id,parent_id);
-                 CREATE TRIGGER disable_chat_diff AFTER UPDATE OF diff ON chat_features
-                 WHEN OLD.diff=1 AND NEW.diff=0 BEGIN
-                    DELETE FROM revision_cursors WHERE chat_id=NEW.chat_id;
-                 END;
-                 PRAGMA user_version=14;",
-            ).await.context("applying migration 14")?;
-        }
-        if version < 15 {
-            tx.execute_batch(
-                "ALTER TABLE prompt_turns ADD COLUMN image_ids TEXT NOT NULL DEFAULT '[]';
-                PRAGMA user_version=15;",
-            )
-            .await
-            .context("applying migration 15")?;
-        }
-        if version < 16 {
-            tx.execute_batch("ALTER TABLE prompt_turns ADD COLUMN session_id TEXT;")
-                .await?;
-            // Backfill each surviving conversation in one transaction, including
-            // branches whose original parent has already expired and been deleted.
-            let mut roots = tx
-                .query(
-                    "SELECT DISTINCT t.chat_id,t.topic_id,COALESCE(t.parent_id,t.message_id) FROM prompt_turns t
-                WHERE NOT EXISTS (SELECT 1 FROM prompt_turns p WHERE p.chat_id=t.chat_id
-                    AND p.topic_id IS t.topic_id AND p.message_id=t.parent_id)",
-                    (),
-                )
-                .await?;
-            while let Some(root) = roots.next().await? {
-                tx.execute("WITH RECURSIVE branch(id) AS (SELECT ?3 UNION ALL
-                    SELECT p.message_id FROM prompt_turns p JOIN branch ON p.parent_id=branch.id
-                    WHERE p.chat_id=?1 AND p.topic_id IS ?2)
-                    UPDATE prompt_turns SET session_id=?4 WHERE chat_id=?1 AND topic_id IS ?2 AND message_id IN branch",
-                    params![root.get::<i64>(0)?, root.get::<Option<i32>>(1)?, root.get::<i32>(2)?, Uuid::new_v4().to_string()]).await?;
-            }
-            tx.execute_batch("PRAGMA user_version=16;").await?;
-        }
-        if version < 19 {
-            // Versions 17 and 18 indexed battle rosters for the retired AI tools.
-            tx.execute_batch(
-                "DROP TRIGGER IF EXISTS collect_played_agents;
-                 DROP TRIGGER IF EXISTS cache_used_agent;
-                 DROP VIEW IF EXISTS played_agents;
-                 DROP TABLE IF EXISTS used_agents;
-                 PRAGMA user_version=19;",
-            )
-            .await
-            .context("retiring the AI roster index")?;
-        }
-        if version < 20 {
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS beta_pending_text (
-                    chat_id INTEGER NOT NULL, revision TEXT NOT NULL, agent INTEGER NOT NULL,
-                    remaining TEXT NOT NULL, PRIMARY KEY(chat_id,revision,agent));
-                 PRAGMA user_version=20;",
-            )
-            .await
-            .context("applying migration 20")?;
-        }
-        tx.commit().await.context("committing migrations")?;
-        Ok(())
     }
 
     async fn optional_string(
@@ -406,7 +103,8 @@ impl Db {
         sql: &str,
         args: impl libsql::params::IntoParams,
     ) -> anyhow::Result<Option<String>> {
-        let mut rows = self.connection()?.query(sql, args).await?;
+        let conn = self.connection.lock().await;
+        let mut rows = conn.query(sql, args).await?;
         rows.next()
             .await?
             .map(|row| row.get(0))
@@ -436,7 +134,9 @@ impl Db {
         } else {
             setting.parse::<rustverse_ai::ModelSelection>()?.to_string()
         };
-        self.connection()?
+        self.connection
+            .lock()
+            .await
             .execute(
                 "INSERT INTO ai_model(id,setting) VALUES(1,?1)
             ON CONFLICT(id) DO UPDATE SET setting=excluded.setting",
@@ -455,7 +155,8 @@ impl Db {
         reply_to: i32,
         participant: Option<i64>,
     ) -> anyhow::Result<Option<PromptSession>> {
-        let mut rows=self.connection()?.query(
+        let conn = self.connection.lock().await;
+        let mut rows = conn.query(
             "WITH RECURSIVE history(message_id,parent_id,question,answer,author,lookup_refs,image_ids,session_id,depth) AS (
                 SELECT message_id,parent_id,question,answer,author,lookup_refs,image_ids,session_id,0 FROM prompt_turns
                 WHERE chat_id=?1 AND topic_id IS ?2 AND expires_at>unixepoch()
@@ -511,7 +212,7 @@ impl Db {
         let refs = (!turn.references.is_empty())
             .then(|| serde_json::to_string(&turn.references))
             .transpose()?;
-        self.connection()?
+        self.connection.lock().await
             .execute(
                 "INSERT INTO prompt_turns(chat_id,topic_id,message_id,parent_id,question,answer,author,lookup_refs,image_ids,session_id)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(chat_id,message_id) DO NOTHING",
@@ -528,7 +229,9 @@ impl Db {
         first: i32,
         message: i32,
     ) -> anyhow::Result<()> {
-        self.connection()?
+        self.connection
+            .lock()
+            .await
             .execute(
                 "INSERT INTO prompt_parts(chat_id,message_id,first_id)
              SELECT chat_id,?3,message_id FROM prompt_turns WHERE chat_id=?1 AND message_id=?2
@@ -546,7 +249,9 @@ impl Db {
         err
     )]
     pub async fn expire_prompt_sessions(&self) -> anyhow::Result<()> {
-        self.connection()?
+        self.connection
+            .lock()
+            .await
             .execute("DELETE FROM prompt_turns WHERE expires_at<=unixepoch()", ())
             .await?;
         Ok(())
@@ -580,13 +285,14 @@ impl Db {
         } else {
             "DELETE FROM ai_bans WHERE user_id=?1"
         };
-        self.connection()?.execute(sql, [user]).await?;
+        self.connection.lock().await.execute(sql, [user]).await?;
         Ok(())
     }
 
     #[tracing::instrument(target = "rustverse::bot", name = "db.ai_users", skip_all, err)]
     pub async fn ai_users(&self, page: u32) -> anyhow::Result<Vec<AgentUser>> {
-        let mut rows=self.connection()?.query(
+        let conn = self.connection.lock().await;
+        let mut rows = conn.query(
           "SELECT r.user_id,substr(r.username,1,32),substr(replace(replace(r.full_name,char(10),' '),char(13),' '),1,64),datetime(r.at_unix,'unixepoch','+3 hours'),
                   r.command,r.decision,g.n,b.user_id IS NOT NULL
            FROM (SELECT max(id) AS last_id,count(*) AS n FROM ai_requests GROUP BY user_id) g
@@ -610,7 +316,9 @@ impl Db {
 
     #[tracing::instrument(target = "rustverse::bot", name = "db.reset_ai_limit", skip_all, err)]
     pub async fn reset_ai_limit(&self, user: i64) -> anyhow::Result<()> {
-        self.connection()?
+        self.connection
+            .lock()
+            .await
             .execute("DELETE FROM ai_cooldowns WHERE user_id=?1", [user])
             .await?;
         Ok(())
@@ -622,7 +330,7 @@ impl Db {
         branch: &str,
         latest: &str,
     ) -> anyhow::Result<Vec<(i64, String)>> {
-        let conn = self.connection()?;
+        let conn = self.connection.lock().await;
         conn.execute(
             "INSERT OR IGNORE INTO revision_cursors SELECT DISTINCT chat_id, ?1, ?2
              FROM users JOIN chat_features USING(chat_id) WHERE diff=1",
@@ -650,8 +358,8 @@ impl Db {
         branch: &str,
         previous: &str,
     ) -> anyhow::Result<bool> {
-        let mut rows = self
-            .connection
+        let conn = self.connection.lock().await;
+        let mut rows = conn
             .query(
                 "SELECT 1 FROM revision_cursors JOIN chat_features USING(chat_id)
              WHERE chat_id=?1 AND branch=?2 AND revision=?3 AND diff=1",
@@ -669,7 +377,7 @@ impl Db {
         prev: &str,
         cur: &str,
     ) -> anyhow::Result<()> {
-        self.connection()?
+        self.connection.lock().await
             .execute(
                 "UPDATE revision_cursors SET revision=?4 WHERE chat_id=?1 AND branch=?2 AND revision=?3",
                 params![chat, branch, prev, cur],
@@ -689,8 +397,8 @@ impl Db {
         chat: i64,
         cur: &str,
     ) -> anyhow::Result<std::collections::HashSet<u64>> {
-        let mut rows = self
-            .connection()?
+        let conn = self.connection.lock().await;
+        let mut rows = conn
             .query(
                 "SELECT agent FROM beta_deliveries WHERE chat_id=?1 AND revision=?2",
                 params![chat, cur],
@@ -714,8 +422,8 @@ impl Db {
         chat: i64,
         cur: &str,
     ) -> anyhow::Result<std::collections::HashMap<u64, Vec<String>>> {
-        let mut rows = self
-            .connection()?
+        let conn = self.connection.lock().await;
+        let mut rows = conn
             .query(
                 "SELECT agent, remaining FROM beta_pending_text WHERE chat_id=?1 AND revision=?2",
                 params![chat, cur],
@@ -744,7 +452,7 @@ impl Db {
         agent: u64,
         remaining: &[String],
     ) -> anyhow::Result<()> {
-        self.connection()?.execute("INSERT INTO beta_pending_text(chat_id,revision,agent,remaining)
+        self.connection.lock().await.execute("INSERT INTO beta_pending_text(chat_id,revision,agent,remaining)
             VALUES(?1,?2,?3,?4) ON CONFLICT(chat_id,revision,agent) DO UPDATE SET remaining=excluded.remaining",
             params![chat,cur,i64::try_from(agent)?,serde_json::to_string(remaining)?]).await?;
         Ok(())
@@ -768,7 +476,7 @@ impl Db {
             .map(i64::try_from)
             .collect::<Result<_, _>>()?;
         let ids = serde_json::to_string(&ids)?;
-        let connection = self.connection()?;
+        let connection = self.connection.lock().await;
         let tx = connection.transaction().await?;
         tx.execute(
             "INSERT OR IGNORE INTO beta_deliveries(chat_id,revision,agent)
@@ -811,7 +519,7 @@ impl Db {
         prompt_version: &str,
         text: &str,
     ) -> anyhow::Result<()> {
-        self.connection()?
+        self.connection.lock().await
             .execute(
                 "INSERT OR IGNORE INTO beta_reports(previous,current,agent,model,prompt_version,report)
                  VALUES(?1,?2,?3,?4,?5,?6)",
@@ -822,7 +530,9 @@ impl Db {
     }
     #[tracing::instrument(target = "rustverse::bot", name = "db.set_cookie", skip_all, err)]
     pub async fn set_cookie(&self, cookie: &str) -> anyhow::Result<()> {
-        self.connection()?
+        self.connection
+            .lock()
+            .await
             .execute(
                 "INSERT INTO cookies(cookie_string) VALUES (?1)",
                 params![cookie],
@@ -838,7 +548,9 @@ impl Db {
         uid: &str,
         nickname: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.connection()?
+        self.connection
+            .lock()
+            .await
             .execute(
                 "INSERT OR REPLACE INTO users(chat_id,telegram_user_id,uid,nickname,registered_at)
              VALUES (?1,?2,?3,?4,datetime('now'))",
@@ -847,10 +559,26 @@ impl Db {
             .await?;
         Ok(())
     }
+    #[tracing::instrument(target = "rustverse::bot", name = "db.fill_nickname", skip_all, err)]
+    pub async fn fill_nickname(&self, user: &UserRow, nickname: &str) -> anyhow::Result<()> {
+        self.connection
+            .lock()
+            .await
+            .execute(
+                "UPDATE users SET nickname=?1 WHERE id=?2 AND chat_id=?3 AND uid=?4
+             AND (nickname IS NULL OR nickname='')",
+                params![nickname, user.id, user.chat_id, user.uid.as_str()],
+            )
+            .await?;
+        Ok(())
+    }
+
     #[tracing::instrument(target = "rustverse::bot", name = "db.remove_user", skip_all, err)]
     pub async fn remove_user(&self, chat_id: i64, uid: &str) -> anyhow::Result<bool> {
         Ok(self
-            .connection()?
+            .connection
+            .lock()
+            .await
             .execute(
                 "DELETE FROM users WHERE chat_id=?1 AND uid=?2",
                 params![chat_id, uid],
@@ -866,30 +594,28 @@ impl Db {
     )]
     pub async fn get_users_by_chat(&self, chat_id: i64) -> anyhow::Result<Vec<UserRow>> {
         self.users(
-            "SELECT chat_id,telegram_user_id,uid,nickname FROM users WHERE chat_id=?1 ORDER BY id",
+            "SELECT chat_id,id,uid,nickname FROM users WHERE chat_id=?1 ORDER BY id",
             params![chat_id],
         )
         .await
     }
     #[tracing::instrument(target = "rustverse::bot", name = "db.get_all_users", skip_all, err)]
     pub async fn get_all_users(&self) -> anyhow::Result<Vec<UserRow>> {
-        self.users(
-            "SELECT chat_id,telegram_user_id,uid,nickname FROM users ORDER BY id",
-            (),
-        )
-        .await
+        self.users("SELECT chat_id,id,uid,nickname FROM users ORDER BY id", ())
+            .await
     }
     async fn users(
         &self,
         sql: &str,
         args: impl libsql::params::IntoParams,
     ) -> anyhow::Result<Vec<UserRow>> {
-        let mut rows = self.connection()?.query(sql, args).await?;
+        let conn = self.connection.lock().await;
+        let mut rows = conn.query(sql, args).await?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().await? {
             out.push(UserRow {
                 chat_id: r.get(0)?,
-                telegram_user_id: r.get(1)?,
+                id: r.get(1)?,
                 uid: r.get(2)?,
                 nickname: r.get(3)?,
             });
@@ -915,7 +641,14 @@ impl Db {
     }
     #[tracing::instrument(target = "rustverse::bot", name = "db.get_user", skip_all, err)]
     pub async fn get_user(&self, chat_id: i64, uid: &str) -> anyhow::Result<Option<UserRow>> {
-        Ok(self.users("SELECT chat_id,telegram_user_id,uid,nickname FROM users WHERE chat_id=?1 AND uid=?2",params![chat_id,uid]).await?.into_iter().next())
+        Ok(self
+            .users(
+                "SELECT chat_id,id,uid,nickname FROM users WHERE chat_id=?1 AND uid=?2",
+                params![chat_id, uid],
+            )
+            .await?
+            .into_iter()
+            .next())
     }
     #[tracing::instrument(
         target = "rustverse::bot",
@@ -924,10 +657,8 @@ impl Db {
         err
     )]
     pub async fn get_distinct_chats(&self) -> anyhow::Result<Vec<i64>> {
-        let mut rows = self
-            .connection()?
-            .query("SELECT DISTINCT chat_id FROM users", ())
-            .await?;
+        let conn = self.connection.lock().await;
+        let mut rows = conn.query("SELECT DISTINCT chat_id FROM users", ()).await?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().await? {
             out.push(r.get(0)?);
@@ -944,7 +675,15 @@ impl Db {
         total_score: i64,
         data_json: &str,
     ) -> anyhow::Result<()> {
-        self.connection()?.execute("INSERT OR IGNORE INTO endgame_results(uid,endgame_type,season_start,season_end,total_score,data_json) VALUES(?1,?2,?3,?4,?5,?6)",params![uid,endgame_type,season_start,season_end,total_score,data_json]).await?;
+        // Only consecutive equal snapshots are redundant. A → B → A is a real change.
+        self.connection.lock().await.execute(
+            "INSERT INTO endgame_results(uid,endgame_type,season_start,season_end,total_score,data_json)
+             SELECT ?1,?2,?3,?4,?5,?6 WHERE NOT EXISTS (
+               SELECT 1 FROM (SELECT season_end,total_score,data_json FROM endgame_results
+                 WHERE uid=?1 AND endgame_type=?2 AND season_start=?3 ORDER BY id DESC LIMIT 1)
+               WHERE season_end=?4 AND total_score=?5 AND data_json=?6)",
+            params![uid,endgame_type,season_start,season_end,total_score,data_json],
+        ).await?;
         Ok(())
     }
     #[tracing::instrument(
@@ -959,7 +698,8 @@ impl Db {
         endgame_type: &str,
         season_start: &str,
     ) -> anyhow::Result<Vec<LeaderboardEntry>> {
-        let mut rows = self.connection()?.query(
+        let conn = self.connection.lock().await;
+        let mut rows = conn.query(
             "SELECT r.uid,u.nickname,r.total_score,r.data_json,r.season_end,r.fetched_at FROM users u
              JOIN endgame_results r ON r.id=(SELECT MAX(x.id) FROM endgame_results x
                  WHERE x.uid=u.uid AND x.endgame_type=?2 AND x.season_start=?3)
@@ -987,18 +727,36 @@ impl Db {
     }
     #[tracing::instrument(
         target = "rustverse::bot",
-        name = "db.get_latest_season_start",
+        name = "db.latest_leaderboard",
         skip_all,
         err
     )]
-    pub async fn get_latest_season_start(
+    pub async fn latest_leaderboard(
         &self,
         chat_id: i64,
         endgame_type: &str,
-    ) -> anyhow::Result<Option<String>> {
-        self.optional_string("SELECT r.season_start FROM users u JOIN endgame_results r ON r.uid=u.uid
-            WHERE u.chat_id=?1 AND r.endgame_type=?2 AND r.season_start<>'' ORDER BY r.season_start DESC LIMIT 1",
-            params![chat_id,endgame_type]).await
+    ) -> anyhow::Result<Option<(String, Vec<LeaderboardEntry>)>> {
+        let seasons = {
+            let conn = self.connection.lock().await;
+            let mut rows = conn.query(
+                "SELECT DISTINCT r.season_start FROM users u JOIN endgame_results r ON r.uid=u.uid
+                 WHERE u.chat_id=?1 AND r.endgame_type=?2 AND r.season_start<>''
+                 ORDER BY r.season_start DESC", params![chat_id,endgame_type]).await?;
+            let mut seasons = Vec::new();
+            while let Some(row) = rows.next().await? {
+                seasons.push(row.get::<String>(0)?);
+            }
+            seasons
+        };
+        for season in seasons {
+            let entries = self
+                .get_latest_results(chat_id, endgame_type, &season)
+                .await?;
+            if !entries.is_empty() {
+                return Ok(Some((season, entries)));
+            }
+        }
+        Ok(None)
     }
 
     #[tracing::instrument(
@@ -1014,7 +772,8 @@ impl Db {
         latest: &str,
         label: &str,
     ) -> anyhow::Result<Vec<(i64, String)>> {
-        let mut rows = self.connection()?.query(
+        let conn = self.connection.lock().await;
+        let mut rows = conn.query(
             "SELECT DISTINCT u.chat_id, r.season_start FROM users u JOIN endgame_results r ON r.uid=u.uid
              WHERE r.endgame_type=?1 AND r.season_start BETWEEN ?2 AND ?3
              AND NOT EXISTS (SELECT 1 FROM checkpoints_posted p WHERE p.chat_id=u.chat_id
@@ -1039,8 +798,8 @@ impl Db {
         select: impl Fn(SeasonResult) -> Option<T>,
     ) -> anyhow::Result<Option<T>> {
         // Walk the existing (uid, endgame_type, season_start, rowid) index backwards.
-        let mut rows = self
-            .connection()?
+        let conn = self.connection.lock().await;
+        let mut rows = conn
             .query(
                 "SELECT season_start,total_score,data_json FROM endgame_results
                  WHERE uid=?1 AND endgame_type=?2 ORDER BY season_start DESC, id DESC",
@@ -1061,8 +820,8 @@ impl Db {
         endgame_type: &str,
         before: &str,
     ) -> anyhow::Result<Option<SeasonResult>> {
-        let mut rows = self
-            .connection()?
+        let conn = self.connection.lock().await;
+        let mut rows = conn
             .query(
                 "SELECT season_start,total_score,data_json FROM endgame_results
              WHERE uid=?1 AND endgame_type=?2 AND season_start<>'' AND season_start<?3
@@ -1078,7 +837,7 @@ impl Db {
     }
     #[tracing::instrument(target = "rustverse::bot", name = "db.cache_avatars", skip_all, err)]
     pub async fn cache_avatars(&self, uid: &str, names: &[(i64, &str)]) -> anyhow::Result<()> {
-        let conn = self.connection()?;
+        let conn = self.connection.lock().await;
         let tx = conn.transaction().await?;
         for (id, name) in names {
             tx.execute("INSERT OR REPLACE INTO avatar_cache(uid,avatar_id,name,updated_at) VALUES(?1,?2,?3,datetime('now'))",params![uid,*id,*name]).await?;
@@ -1116,7 +875,8 @@ impl Db {
         season_start: &str,
         checkpoint: &str,
     ) -> anyhow::Result<bool> {
-        let mut rows=self.connection()?.query("SELECT EXISTS(SELECT 1 FROM checkpoints_posted WHERE chat_id=?1 AND endgame_type=?2 AND season_start=?3 AND checkpoint=?4)",params![chat_id,endgame_type,season_start,checkpoint]).await?;
+        let conn = self.connection.lock().await;
+        let mut rows = conn.query("SELECT EXISTS(SELECT 1 FROM checkpoints_posted WHERE chat_id=?1 AND endgame_type=?2 AND season_start=?3 AND checkpoint=?4)",params![chat_id,endgame_type,season_start,checkpoint]).await?;
         Ok(rows
             .next()
             .await?
@@ -1137,7 +897,7 @@ impl Db {
         season_start: &str,
         checkpoint: &str,
     ) -> anyhow::Result<()> {
-        self.connection()?.execute("INSERT OR IGNORE INTO checkpoints_posted(chat_id,endgame_type,season_start,checkpoint) VALUES(?1,?2,?3,?4)",params![chat_id,endgame_type,season_start,checkpoint]).await?;
+        self.connection.lock().await.execute("INSERT OR IGNORE INTO checkpoints_posted(chat_id,endgame_type,season_start,checkpoint) VALUES(?1,?2,?3,?4)",params![chat_id,endgame_type,season_start,checkpoint]).await?;
         Ok(())
     }
     #[tracing::instrument(
@@ -1152,8 +912,8 @@ impl Db {
         event_kind: &str,
         season_id: &str,
     ) -> anyhow::Result<bool> {
-        let mut rows = self
-            .connection()?
+        let conn = self.connection.lock().await;
+        let mut rows = conn
             .query(
                 "SELECT EXISTS(SELECT 1 FROM season_announcements
              WHERE chat_id=?1 AND event_kind=?2 AND season_id=?3)",
@@ -1180,7 +940,9 @@ impl Db {
         season_id: &str,
         starts_at: &str,
     ) -> anyhow::Result<()> {
-        self.connection()?
+        self.connection
+            .lock()
+            .await
             .execute(
                 "INSERT OR IGNORE INTO season_announcements
              (chat_id,event_kind,season_id,starts_at) VALUES(?1,?2,?3,?4)",
@@ -1202,7 +964,7 @@ impl Db {
         active_codes: &[&str],
     ) -> anyhow::Result<HashMap<String, Vec<i64>>> {
         let codes = serde_json::to_string(active_codes)?;
-        let conn = self.connection()?;
+        let conn = self.connection.lock().await;
         conn.execute(
             "INSERT OR IGNORE INTO promo_chat_baselines(chat_id, codes_json)
              SELECT DISTINCT chat_id, ?1 FROM users",
@@ -1236,7 +998,9 @@ impl Db {
         err
     )]
     pub async fn mark_promo_announced(&self, chat: i64, code: &str) -> anyhow::Result<()> {
-        self.connection()?
+        self.connection
+            .lock()
+            .await
             .execute(
                 "INSERT OR IGNORE INTO promo_announcements(chat_id, code) VALUES (?1, ?2)",
                 params![chat, code],
@@ -1252,7 +1016,7 @@ impl Db {
         err
     )]
     pub async fn cache_season_events(&self, events: &[SeasonEvent]) -> anyhow::Result<()> {
-        let conn = self.connection()?;
+        let conn = self.connection.lock().await;
         let tx = conn.transaction().await?;
         // Both Nanoka indexes were fetched successfully before this method is
         // called, so replacing this small cache keeps it authoritative.
@@ -1287,8 +1051,8 @@ impl Db {
         endgame_type: &str,
         after: &str,
     ) -> anyhow::Result<Option<SeasonEvent>> {
-        let mut rows = self
-            .connection()?
+        let conn = self.connection.lock().await;
+        let mut rows = conn
             .query(
                 "SELECT endgame_type,season_id,starts_at,ends_at,name FROM season_events
              WHERE endgame_type=?1 AND starts_at>?2 ORDER BY starts_at LIMIT 1",
@@ -1315,7 +1079,8 @@ impl Db {
         err
     )]
     pub async fn active_season_events(&self, now: &str) -> anyhow::Result<Vec<SeasonEvent>> {
-        let mut rows = self.connection()?.query(
+        let conn = self.connection.lock().await;
+        let mut rows = conn.query(
             "SELECT endgame_type,season_id,starts_at,ends_at,name FROM season_events
              WHERE starts_at<=?1 AND (ends_at IS NULL OR ends_at>?1) ORDER BY endgame_type,starts_at DESC",
             params![now],
@@ -1342,13 +1107,18 @@ impl Db {
         if retention_days <= 0 {
             bail!("retention_days must be greater than zero");
         }
-        let changed=self.connection()?.execute("DELETE FROM endgame_results WHERE fetched_at < datetime('now','-' || ?1 || ' days') AND id NOT IN(SELECT MAX(id) FROM endgame_results GROUP BY uid,endgame_type,season_start)",params![retention_days]).await?;
+        let changed = self.connection.lock().await.execute(
+            "DELETE FROM endgame_results
+             WHERE fetched_at < datetime('now','-' || ?1 || ' days')
+             AND id NOT IN (SELECT MAX(id) FROM endgame_results GROUP BY uid,endgame_type,season_start)",
+            params![retention_days],
+        ).await?;
         usize::try_from(changed).context("affected row count is too large")
     }
     #[tracing::instrument(target = "rustverse::bot", name = "db.web_chats", skip_all, err)]
     pub async fn web_chats(&self) -> anyhow::Result<Vec<WebChatSummary>> {
-        let mut rows = self
-            .connection()?
+        let conn = self.connection.lock().await;
+        let mut rows = conn
             .query(
                 "SELECT chat_id,COUNT(*) FROM users WHERE chat_id<0 GROUP BY chat_id ORDER BY chat_id",
                 (),
@@ -1373,12 +1143,11 @@ impl Db {
         if chat_id >= 0 {
             return Ok(Vec::new());
         }
-        let Some(season_start) = self.get_latest_season_start(chat_id, endgame_type).await? else {
+        let Some((season_start, entries)) = self.latest_leaderboard(chat_id, endgame_type).await?
+        else {
             return Ok(Vec::new());
         };
-        Ok(self
-            .get_latest_results(chat_id, endgame_type, &season_start)
-            .await?
+        Ok(entries
             .into_iter()
             .map(|entry| WebLeaderboardEntry {
                 uid: entry.uid,
@@ -1394,13 +1163,16 @@ impl Db {
     pub async fn web_history(
         &self,
         uid: &str,
+        kind: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<WebHistoryEntry>> {
         let limit = i64::try_from(limit)?;
-        let mut rows=self.connection()?.query(
+        let conn = self.connection.lock().await;
+        let mut rows = conn.query(
             "SELECT endgame_type,season_start,season_end,total_score,fetched_at FROM
-             (SELECT id,endgame_type,season_start,season_end,total_score,fetched_at FROM endgame_results WHERE uid=?1 ORDER BY id DESC LIMIT ?2)
-             ORDER BY id ASC",params![uid,limit]).await?;
+             (SELECT id,endgame_type,season_start,season_end,total_score,fetched_at FROM endgame_results
+              WHERE uid=?1 AND (?2 IS NULL OR endgame_type=?2) ORDER BY id DESC LIMIT ?3)
+             ORDER BY id ASC",params![uid,kind,limit]).await?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().await? {
             out.push(WebHistoryEntry {
@@ -1418,7 +1190,7 @@ impl Db {
 #[derive(Debug, Clone)]
 pub struct UserRow {
     pub chat_id: i64,
-    pub telegram_user_id: i64,
+    pub id: i64,
     pub uid: String,
     pub nickname: Option<String>,
 }
@@ -1519,6 +1291,163 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn rollback_cannot_undo_an_independent_registration() {
+        let db = Db::new_test().await.unwrap();
+        let conn = db.connection.lock().await;
+        let tx = conn.transaction().await.unwrap();
+        let write = db.add_user(-1, 2, "111", None);
+        tokio::pin!(write);
+        assert!(futures_util::poll!(&mut write).is_pending());
+        tx.rollback().await.unwrap();
+        drop(conn);
+        write.await.unwrap();
+        assert!(db.get_user(-1, "111").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn late_nickname_only_updates_the_original_registration() {
+        let db = Db::new_test().await.unwrap();
+        db.add_user(-1, 1, "111", None).await.unwrap();
+        let old = db.get_all_users().await.unwrap().remove(0);
+        db.remove_user(-1, "111").await.unwrap();
+        db.fill_nickname(&old, "Old").await.unwrap();
+        assert!(db.get_distinct_chats().await.unwrap().is_empty());
+        db.add_user(-1, 1, "111", None).await.unwrap();
+        db.fill_nickname(&old, "Old").await.unwrap();
+        let current = db.get_user(-1, "111").await.unwrap().unwrap();
+        assert!(current.nickname.is_none());
+        db.fill_nickname(&current, "New").await.unwrap();
+        db.fill_nickname(&current, "Stale").await.unwrap();
+        assert_eq!(
+            db.get_user(-1, "111")
+                .await
+                .unwrap()
+                .unwrap()
+                .nickname
+                .as_deref(),
+            Some("New")
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_upgrade_and_retention_keep_the_latest_state_per_season() {
+        let database = Builder::new_local(":memory:").build().await.unwrap();
+        let conn = database.connect().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE endgame_results (
+                id INTEGER PRIMARY KEY, uid TEXT, endgame_type TEXT, season_start TEXT,
+                season_end TEXT, total_score INTEGER, data_json TEXT, fetched_at TEXT);
+             INSERT INTO endgame_results VALUES
+                (1,'111','shiyu_defense','01','end',10,'{}','2000-01-01'),
+                (2,'111','shiyu_defense','01','end',20,'{}','2000-01-02'),
+                (3,'111','shiyu_defense','01','end',10,'{}','2000-01-03'),
+                (4,'111','shiyu_defense','02','end',30,'{}','2000-01-04');",
+        )
+        .await
+        .unwrap();
+        let db = Db {
+            connection: tokio::sync::Mutex::new(conn),
+        };
+        db.migrate().await.unwrap();
+        assert_eq!(db.web_history("111", None, 10).await.unwrap().len(), 4);
+        assert_eq!(db.cleanup_old_results(90).await.unwrap(), 2);
+        let rows = db.web_history("111", None, 10).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.total_score).collect::<Vec<_>>(),
+            [10, 30]
+        );
+    }
+
+    #[tokio::test]
+    async fn v20_upgrade_preserves_snapshots_and_allows_return_to_an_earlier_score() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file:{}", dir.path().join("v20.db").display());
+        let db = Db::connect(&url).await.unwrap();
+        let kind = "shiyu_defense";
+        db.add_user(-1, 1, "111", None).await.unwrap();
+        db.insert_result("111", kind, "season", "end", 10, "{}")
+            .await
+            .unwrap();
+        db.connection
+            .lock()
+            .await
+            .execute_batch(
+                "CREATE UNIQUE INDEX idx_results_snapshot_unique ON endgame_results(
+                uid,endgame_type,season_start,season_end,total_score,data_json);
+             PRAGMA user_version=20;",
+            )
+            .await
+            .unwrap();
+        drop(db);
+        let db = Db::connect(&url).await.unwrap();
+        for score in [10, 20, 20, 10, 10] {
+            db.insert_result("111", kind, "season", "end", score, "{}")
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.web_leaderboard(-1, kind).await.unwrap()[0].total_score,
+            10
+        );
+        let rows = db.web_history("111", None, 10).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.total_score).collect::<Vec<_>>(),
+            [10, 20, 10]
+        );
+    }
+
+    #[tokio::test]
+    async fn history_filters_before_limiting_and_empty_seasons_do_not_hide_rankings() {
+        let db = Db::new_test().await.unwrap();
+        let kind = "shiyu_defense";
+        db.add_user(-1, 1, "111", None).await.unwrap();
+        db.insert_result("111", kind, "01", "end", 11, "{}")
+            .await
+            .unwrap();
+        db.insert_result("111", kind, "02", "end", 0, r#"{"brief":null}"#)
+            .await
+            .unwrap();
+        db.insert_result("111", "deadly_assault", "03", "end", 42, "{}")
+            .await
+            .unwrap();
+        let history = db.web_history("111", Some(kind), 2).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|row| row.endgame_type == kind));
+        assert_eq!(
+            db.web_leaderboard(-1, kind).await.unwrap()[0].season_start,
+            "01"
+        );
+        assert!(
+            db.get_latest_results(-1, kind, "02")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn shiyu_layer_order_does_not_change_snapshot_identity() {
+        let db = Db::new_test().await.unwrap();
+        for raw in [
+            r#"{"first_layer_detail":{},"fourth_layer_detail":{}}"#,
+            r#"{"fourth_layer_detail":{},"first_layer_detail":{}}"#,
+        ] {
+            let data: rustverse::models::zzz::ZZZShiyuDefense = serde_json::from_str(raw).unwrap();
+            db.insert_result(
+                "111",
+                "shiyu_defense",
+                "01",
+                "end",
+                40,
+                &serde_json::to_string(&data).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(db.web_history("111", None, 10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn season_index_cache_is_normalized_and_replaced() {
         let db = Db::new_test().await.unwrap();
         let first = SeasonEvent {
@@ -1573,6 +1502,8 @@ mod tests {
                 .await
                 .unwrap();
             db.connection
+                .lock()
+                .await
                 .execute_batch(
                     "CREATE VIEW played_agents AS SELECT uid FROM endgame_results;
                  CREATE TRIGGER collect_played_agents AFTER INSERT ON endgame_results BEGIN
@@ -1582,7 +1513,7 @@ mod tests {
                 .await
                 .unwrap();
             if version == 18 {
-                db.connection.execute_batch(
+                db.connection.lock().await.execute_batch(
                     "CREATE TABLE used_agents(uid TEXT, avatar_id INTEGER, PRIMARY KEY(uid,avatar_id));
                      CREATE TRIGGER cache_used_agent AFTER INSERT ON used_agents BEGIN
                          INSERT OR IGNORE INTO avatar_cache(uid,avatar_id,name) VALUES(NEW.uid,NEW.avatar_id,'');
@@ -1590,6 +1521,8 @@ mod tests {
                 ).await.unwrap();
             }
             db.connection
+                .lock()
+                .await
                 .execute(&format!("PRAGMA user_version={version}"), ())
                 .await
                 .unwrap();
@@ -1597,6 +1530,8 @@ mod tests {
 
             let mut state = db
                 .connection
+                .lock()
+                .await
                 .query(
                     "SELECT user_version,(SELECT count(*) FROM sqlite_master WHERE name IN
                  ('played_agents','used_agents','collect_played_agents','cache_used_agent'))
@@ -1619,7 +1554,7 @@ mod tests {
             db.insert_result("111", "deadly_assault", "second", "end", 20, "{}")
                 .await
                 .unwrap();
-            assert_eq!(db.web_history("111", 10).await.unwrap().len(), 2);
+            assert_eq!(db.web_history("111", None, 10).await.unwrap().len(), 2);
         }
     }
 
@@ -1643,7 +1578,10 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(db.web_history("123456789", 10).await.unwrap().len(), 1);
+        assert_eq!(
+            db.web_history("123456789", None, 10).await.unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -1716,13 +1654,8 @@ mod tests {
             (da, [("111111", 80_000), ("222222", 70_000)]),
             (shiyu, [("222222", 70_000), ("111111", 60_000)]),
         ] {
-            let season = db
-                .get_latest_season_start(chat, kind)
-                .await
-                .unwrap()
-                .unwrap();
+            let (season, entries) = db.latest_leaderboard(chat, kind).await.unwrap().unwrap();
             assert_eq!(season, current);
-            let entries = db.get_latest_results(chat, kind, &season).await.unwrap();
             let public = db.web_leaderboard(chat, kind).await.unwrap();
             assert_eq!(entries.len(), expected.len());
             assert_eq!(public.len(), expected.len());
@@ -1785,10 +1718,14 @@ mod tests {
         let url = format!("file:{}", dir.path().join("report.db").display());
         let db = Db::connect(&url).await.unwrap();
         db.connection
+            .lock()
+            .await
             .execute_batch("DROP TABLE beta_pending_text; PRAGMA user_version=19;")
             .await
             .unwrap();
         db.connection
+            .lock()
+            .await
             .execute(
                 "INSERT INTO beta_deliveries(chat_id,revision,agent) VALUES(5,\'r2\',1)",
                 (),
@@ -1914,8 +1851,9 @@ mod tests {
         db.ban_ai(10, false).await.unwrap();
         assert_eq!(ask(10).await.unwrap(), "allowed");
         assert_eq!(ask(20).await.unwrap(), "limited");
-        db.connection()
-            .unwrap()
+        db.connection
+            .lock()
+            .await
             .execute(
                 "UPDATE ai_cooldowns SET until_unix=unixepoch() WHERE user_id=20",
                 (),
@@ -1938,6 +1876,8 @@ mod tests {
     async fn v15_migration_groups_replies_and_keeps_unrelated_sessions_separate() {
         let db = Db::new_test().await.unwrap();
         db.connection
+            .lock()
+            .await
             .execute_batch(
                 "ALTER TABLE prompt_turns DROP COLUMN session_id;
             PRAGMA user_version=15;
@@ -1970,7 +1910,7 @@ mod tests {
     #[tokio::test]
     async fn v14_text_sessions_accept_image_replies_after_migration() {
         let db = Db::new_test().await.unwrap();
-        db.connection.execute_batch("ALTER TABLE prompt_turns DROP COLUMN session_id; ALTER TABLE prompt_turns DROP COLUMN image_ids;
+        db.connection.lock().await.execute_batch("ALTER TABLE prompt_turns DROP COLUMN session_id; ALTER TABLE prompt_turns DROP COLUMN image_ids;
             PRAGMA user_version=14;
             INSERT INTO prompt_turns(chat_id,message_id,question,answer) VALUES(1,1,'before','answer');").await.unwrap();
         db.migrate().await.unwrap();
@@ -2102,8 +2042,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        db.connection()
-            .unwrap()
+        db.connection
+            .lock()
+            .await
             .execute(
                 "UPDATE prompt_turns SET expires_at=unixepoch() WHERE message_id=100",
                 (),

@@ -2,13 +2,15 @@
 const HIRES_WIDTH: &str = "2560";
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 
 use anyhow::{Context, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use nanoka::calendar::{IndexedSeason, MOSCOW};
 use nanoka::types::{BossSeasonDetail, EndgameType, SeasonDetail};
 use rustverse::models::zzz::{ZZZDeadlyAssault, ZZZDeadlyAssaultRoom, ZZZShiyuDefense};
 use serde::{Deserialize, Serialize};
@@ -51,110 +53,179 @@ impl Template {
     }
 }
 
-/// Equivalent to walking `jq '.. | strings'` and selecting remote PNG/WebP strings.
-fn image_urls(value: &Value, urls: &mut BTreeSet<String>) {
+// Player templates expect a local filename in place of each avatar URL.
+fn prepare_portraits(value: &mut Value, urls: &mut BTreeSet<String>) {
     match value {
-        Value::String(s)
-            if (s.starts_with("https://") || s.starts_with("http://"))
-                && (s.contains("webp") || s.contains("png")) =>
-        {
-            urls.insert(s.clone());
+        Value::Array(items) => items.iter_mut().for_each(|v| prepare_portraits(v, urls)),
+        Value::Object(items) => {
+            for (key, value) in items {
+                if key == "role_square_url"
+                    && let Value::String(url) = value
+                    && (url.starts_with("https://") || url.starts_with("http://"))
+                {
+                    let name = image_filename(url);
+                    urls.insert(std::mem::replace(url, name));
+                } else {
+                    prepare_portraits(value, urls);
+                }
+            }
         }
-        Value::Array(items) => items.iter().for_each(|v| image_urls(v, urls)),
-        Value::Object(items) => items.values().for_each(|v| image_urls(v, urls)),
         _ => (),
     }
 }
 
-fn image_filename(url: &str) -> anyhow::Result<&str> {
-    // Match the templates' split("/").last() exactly; never rewrite input URLs.
-    let name = url
-        .rsplit('/')
-        .next()
-        .context("image URL has no filename")?;
-    ensure!(
-        !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', '\0']),
-        "invalid image filename"
-    );
-    Ok(name)
+// Shiyu shows each monster's portrait, not the shared room icon.
+fn shiyu_monster_urls(input: &Value) -> BTreeSet<String> {
+    fn values(value: &Value) -> impl Iterator<Item = &Value> {
+        value.as_object().into_iter().flat_map(|map| map.values())
+    }
+
+    values(&input["zone"])
+        .filter_map(|zone| values(&zone["layer_room"]).next())
+        .flat_map(|room| values(&room["monster_list"]))
+        .filter_map(|monster| monster["image"].as_str())
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .map(str::to_owned)
+        .collect()
 }
 
-async fn download(
+fn image_filename(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let ext = if path.ends_with(".webp") {
+        "webp"
+    } else {
+        "png"
+    };
+    use std::fmt::Write;
+    let mut name = String::with_capacity(69);
+    for byte in Sha256::digest(url.as_bytes()) {
+        write!(&mut name, "{byte:02x}").unwrap();
+    }
+    name.push('.');
+    name.push_str(ext);
+    name
+}
+
+fn image_cache() -> PathBuf {
+    std::env::var_os("IMAGE_CACHE_DIR")
+        .unwrap_or_else(|| "images".into())
+        .into()
+}
+
+#[derive(Clone, Copy)]
+enum Portrait {
+    Agent,
+    Monster,
+}
+
+async fn stage_image(
     client: &reqwest::Client,
     cache: &Path,
+    directory: &Path,
     url: &str,
-) -> anyhow::Result<Option<PathBuf>> {
-    let path = cache.join(image_filename(url)?);
-    if fs::metadata(&path)
-        .await
-        .is_ok_and(|m| m.is_file() && m.len() > 0)
-    {
-        return Ok(Some(path));
+    kind: Portrait,
+) -> anyhow::Result<Option<String>> {
+    let name = image_filename(url);
+    let path = cache.join(&name);
+    let cached = fs::read(&path).await.ok().filter(|data| !data.is_empty());
+    let publish = cached.is_none();
+    let bytes = if let Some(data) = cached {
+        data.into()
+    } else {
+        let response = client.get(url).send().await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            tracing::warn!(url, "image not found (HTTP 404)");
+            return Ok(None);
+        }
+        response.error_for_status()?.bytes().await?
+    };
+    ensure!(!bytes.is_empty(), "empty image response");
+    let monster_mime = if matches!(kind, Portrait::Monster) {
+        // Avoid handing a CDN error page or a truncated WebP to Typst.
+        let webp = bytes.starts_with(b"RIFF")
+            && bytes.get(8..12) == Some(b"WEBP")
+            && u32::from_le_bytes(bytes[4..8].try_into()?) as usize == bytes.len() - 8;
+        if webp {
+            Some("image/webp")
+        } else {
+            validate_png(&bytes).context("invalid monster portrait")?;
+            Some("image/png")
+        }
+    } else {
+        None
+    };
+    if publish {
+        // Publish only complete downloads, including when multiple renders share the cache.
+        let temporary = tempfile::NamedTempFile::new_in(cache)?;
+        fs::write(temporary.path(), &bytes).await?;
+        temporary.persist(&path).map_err(|e| e.error)?;
     }
-    let response = client.get(url).send().await?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        // JSON includes art unused by some templates. Missing art is fatal only
-        // when Typst actually reads it; never substitute an unrelated image.
-        eprintln!("image not found (HTTP 404): {url}");
-        return Ok(None);
+    // Typst sizes the SVG mask after laying out the text. Embed the raster
+    // in the SVG as a data URI, leaving the shared image cache unchanged.
+    if let Some(mime) = monster_mime {
+        let name = format!("{name}.uri");
+        let mut uri = format!("data:{mime};base64,");
+        STANDARD.encode_string(&bytes, &mut uri);
+        fs::write(directory.join(&name), uri).await?;
+        return Ok(Some(name));
     }
-    let bytes = response.error_for_status()?.bytes().await?;
-    ensure!(!bytes.is_empty(), "empty image response from {url}");
-    // Publish only complete downloads, including when multiple renders share the cache.
-    let temporary = tempfile::NamedTempFile::new_in(cache)?;
-    fs::write(temporary.path(), &bytes).await?;
-    temporary.persist(&path).map_err(|e| e.error)?;
-    Ok(Some(path))
+    fs::write(directory.join(&name), &bytes).await?;
+    Ok(Some(name))
 }
 
 #[tracing::instrument(target = "rustverse::bot", name = "render.assets", skip_all, err)]
 async fn stage_images(
-    input: &Value,
-    season: Option<&Value>,
+    urls: BTreeSet<String>,
     directory: &Path,
-) -> anyhow::Result<()> {
-    let mut urls = BTreeSet::new();
-    image_urls(input, &mut urls);
-    if let Some(season) = season {
-        image_urls(season, &mut urls);
+    cache: &Path,
+    kind: Portrait,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut staged = BTreeMap::new();
+    if urls.is_empty() {
+        return Ok(staged);
     }
-    let cache =
-        PathBuf::from(std::env::var_os("IMAGE_CACHE_DIR").unwrap_or_else(|| "images".into()));
-    fs::create_dir_all(&cache).await?;
+    fs::create_dir_all(cache).await?;
+    let timeout = match kind {
+        Portrait::Agent => 60,
+        Portrait::Monster => 8,
+    };
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(timeout))
         .build()?;
     let mut jobs = tokio::task::JoinSet::new();
-    for url in urls {
-        let (client, cache, directory) = (client.clone(), cache.clone(), directory.to_owned());
-        jobs.spawn(async move {
-            let path = download(&client, &cache, &url)
-                .await
-                .with_context(|| format!("downloading {url}"))?;
-            if let Some(path) = path {
-                fs::copy(&path, directory.join(image_filename(&url)?)).await?;
+    let mut urls = urls.into_iter();
+    loop {
+        for url in urls.by_ref().take(8 - jobs.len()) {
+            let (client, cache, directory) =
+                (client.clone(), cache.to_owned(), directory.to_owned());
+            jobs.spawn(async move {
+                stage_image(&client, &cache, &directory, &url, kind)
+                    .await
+                    .with_context(|| format!("staging {url}"))
+                    .map(|file| file.map(|name| (url, name)))
+            });
+        }
+        let Some(result) = jobs.join_next().await else {
+            break;
+        };
+        match result? {
+            Ok(Some((url, name))) => {
+                staged.insert(url, name);
             }
-            Ok::<_, anyhow::Error>(())
-        });
-        if jobs.len() >= 8 {
-            jobs.join_next()
-                .await
-                .context("missing download task")???;
+            Ok(None) => (),
+            Err(error) if matches!(kind, Portrait::Monster) => {
+                tracing::warn!(?error, "skipping monster portrait");
+            }
+            Err(error) => return Err(error),
         }
     }
-    while let Some(result) = jobs.join_next().await {
-        result??;
-    }
-    Ok(())
+    Ok(staged)
 }
 
-async fn pipeline(
-    directory: &Path,
-    typst: &std::ffi::OsStr,
-    resvg: &std::ffi::OsStr,
-    sizing: [&str; 2],
-) -> anyhow::Result<Vec<u8>> {
-    let mut compiler = Command::new(typst)
+fn typst_command(directory: &Path, typst: &std::ffi::OsStr) -> Command {
+    let mut command = Command::new(typst);
+    command
         .current_dir(directory)
         .args([
             "compile",
@@ -164,13 +235,22 @@ async fn pipeline(
             ".",
             "--format",
             "svg",
-            "template.typ",
-            "-",
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    command
+}
+
+async fn pipeline(
+    directory: &Path,
+    typst: &std::ffi::OsStr,
+    resvg: &std::ffi::OsStr,
+    sizing: [&str; 2],
+) -> anyhow::Result<Vec<u8>> {
+    let mut compiler = typst_command(directory, typst)
+        .args(["template.typ", "-"])
+        .stdout(Stdio::piped())
         .spawn()
         .context("starting typst CLI")?;
     let pipe: Stdio = compiler
@@ -211,11 +291,60 @@ async fn pipeline(
     let png = fs::read(directory.join("output.png"))
         .await
         .context("reading resvg PNG")?;
+    validate_png(&png)?;
+    Ok(png)
+}
+
+fn validate_png(png: &[u8]) -> anyhow::Result<()> {
     ensure!(
         png.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "resvg output is not a PNG"
+        "invalid PNG signature"
     );
-    Ok(png)
+    Ok(())
+}
+
+// Compile all pages together so they share the same layout, fonts and page count.
+// The private directory is new for each render. Read pages in physical order.
+async fn album_pipeline(directory: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
+    let typst = std::env::var_os("TYPST_BIN").unwrap_or_else(|| "typst".into());
+    let resvg = std::env::var_os("RESVG_BIN").unwrap_or_else(|| "resvg".into());
+    let output = typst_command(directory, &typst)
+        .args(["--input", "album=true", "template.typ", "page-{p}.svg"])
+        .output()
+        .instrument(tracing::info_span!(target: "rustverse::bot", "render.typst"))
+        .await
+        .context("compiling season album")?;
+    ensure!(
+        output.status.success(),
+        "typst: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut cards = Vec::new();
+    for page in 1.. {
+        let svg = directory.join(format!("page-{page}.svg"));
+        if !fs::try_exists(&svg).await? {
+            break;
+        }
+        let output = Command::new(&resvg)
+            .current_dir(directory)
+            .args(["-z", "4"])
+            .arg(svg)
+            .arg("-c")
+            .kill_on_drop(true)
+            .output()
+            .instrument(tracing::info_span!(target: "rustverse::bot", "render.resvg", page))
+            .await
+            .context("rasterizing season card")?;
+        ensure!(
+            output.status.success(),
+            "resvg page {page}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        validate_png(&output.stdout)?;
+        cards.push(output.stdout);
+    }
+    ensure!(!cards.is_empty(), "typst produced no season cards");
+    Ok(cards)
 }
 
 /// Stage available images from the cache or remote sources before rendering.
@@ -225,21 +354,64 @@ pub async fn render(
     input: &Value,
     season: Option<&Value>,
 ) -> anyhow::Result<Vec<u8>> {
+    let directory = stage_template(template, input, season, &image_cache()).await?;
+    let typst = std::env::var_os("TYPST_BIN").unwrap_or_else(|| "typst".into());
+    let resvg = std::env::var_os("RESVG_BIN").unwrap_or_else(|| "resvg".into());
+    let sizing = match template {
+        Template::DeadlyInfo | Template::ShiyuInfo => ["-z", "4"],
+        _ => ["--width", HIRES_WIDTH],
+    };
+    pipeline(directory.path(), &typst, &resvg, sizing).await
+}
+
+async fn stage_template(
+    template: Template,
+    input: &Value,
+    season: Option<&Value>,
+    cache: &Path,
+) -> anyhow::Result<tempfile::TempDir> {
     ensure!(
         !matches!(template, Template::Shiyu) || season.is_some(),
         "individual Shiyu requires season JSON"
     );
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    fs::create_dir(root.join("images")).await?;
+    let images = root.join("images");
+    fs::create_dir(&images).await?;
     fs::write(root.join("template.typ"), template.source()).await?;
     fs::write(root.join("prelude.typ"), include_bytes!("../prelude.typ")).await?;
     fs::write(root.join("inpin.ttf"), include_bytes!("../inpin.ttf")).await?;
-    fs::write(root.join("input.json"), serde_json::to_vec(input)?).await?;
+    let mut input = std::borrow::Cow::Borrowed(input);
+    match template {
+        Template::Da | Template::Shiyu => {
+            let mut urls = BTreeSet::new();
+            prepare_portraits(input.to_mut(), &mut urls);
+            stage_images(urls, &images, cache, Portrait::Agent).await?;
+        }
+        Template::ShiyuInfo => {
+            let portraits = stage_images(
+                shiyu_monster_urls(&input),
+                &images,
+                cache,
+                Portrait::Monster,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "monster portraits unavailable");
+                BTreeMap::new()
+            });
+            input
+                .to_mut()
+                .as_object_mut()
+                .context("invalid season JSON")?
+                .insert("portraits".into(), serde_json::to_value(portraits)?);
+        }
+        Template::DeadlyInfo | Template::TopDa | Template::TopShiyu => (),
+    }
+    fs::write(root.join("input.json"), serde_json::to_vec(input.as_ref())?).await?;
     if let Some(season) = season {
         fs::write(root.join("season.json"), serde_json::to_vec(season)?).await?;
     }
-    stage_images(input, season, &root.join("images")).await?;
     for (name, bytes) in [
         ("da.webp", include_bytes!("../image/da.webp").as_slice()),
         (
@@ -251,16 +423,9 @@ pub async fn render(
             include_bytes!("../image/star-icon.png").as_slice(),
         ),
     ] {
-        fs::write(root.join("images").join(name), bytes).await?;
+        fs::write(images.join(name), bytes).await?;
     }
-    let typst = std::env::var_os("TYPST_BIN").unwrap_or_else(|| "typst".into());
-    let resvg = std::env::var_os("RESVG_BIN").unwrap_or_else(|| "resvg".into());
-    let sizing = match template {
-        // The 20 cm season pages are already wider than 2560 px at this zoom.
-        Template::DeadlyInfo | Template::ShiyuInfo => ["-z", "4"],
-        _ => ["--width", HIRES_WIDTH],
-    };
-    pipeline(root, &typst, &resvg, sizing).await
+    Ok(directory)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -349,12 +514,48 @@ pub async fn shiyu(
     )
     .await
 }
+/// Header fields shared by the Telegram picker, album captions and season cards.
+/// For a preview, the template prints just the label, with no date range.
+pub fn season_dates(season: &IndexedSeason) -> (String, String) {
+    if season.is_preview {
+        return ("Бета-превью · дата не объявлена".into(), String::new());
+    }
+    let begin = season
+        .starts_at
+        .with_timezone(&MOSCOW)
+        .date_naive()
+        .to_string();
+    let end = season
+        .ends_at
+        .map(|t| t.with_timezone(&MOSCOW).date_naive().to_string())
+        .unwrap_or_else(|| "—".into());
+    (begin, end)
+}
+
+#[tracing::instrument(
+    target = "rustverse::bot",
+    name = "card.render",
+    skip_all,
+    err,
+    fields(template = ?template)
+)]
+async fn season_album(template: Template, input: &Value) -> anyhow::Result<Vec<Vec<u8>>> {
+    let directory = stage_template(template, input, None, &image_cache()).await?;
+    tokio::time::timeout(Duration::from_secs(120), album_pipeline(directory.path()))
+        .await
+        .context("season album rendering exceeded 120 seconds")?
+}
+
+/// The shared buffs, when available, followed by the Deadly Assault bosses.
 pub async fn deadly_info(
     data: &BossSeasonDetail,
     begin: &str,
     end: &str,
-) -> anyhow::Result<Vec<u8>> {
-    ensure!(!data.modes.is_empty(), "Deadly Assault season has no modes");
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    ensure!(
+        data.modes.iter().any(|mode| !mode.zone.is_empty()),
+        "Deadly Assault season has no rooms"
+    );
     let mut input = serde_json::to_value(data)?;
     input["begin_time"] = begin.into();
     input["end_time"] = end.into();
@@ -363,22 +564,23 @@ pub async fn deadly_info(
         .context("missing modes")?
         .sort_by_key(|mode| {
             let id = mode["id"].as_u64().unwrap_or(0);
-            (id != data.id, id)
+            (id != data.id, mode["zone_type"] == 1002, id)
         });
-    render(Template::DeadlyInfo, &input, None).await
+    season_album(Template::DeadlyInfo, &input).await
 }
-pub async fn shiyu_info(data: &SeasonDetail) -> anyhow::Result<Vec<u8>> {
+
+/// One card per room of Critical Node stage 5.
+pub async fn shiyu_info(data: &SeasonDetail) -> anyhow::Result<Vec<Vec<u8>>> {
     let stage = data
         .zone
         .values()
         .find(|zone| zone.stage_num == 5 && !zone.child.is_empty())
         .context("Shiyu season has no Critical Node stage 5")?;
     let mut input = serde_json::to_value(data)?;
-    input["zone"]
-        .as_object_mut()
-        .context("missing zones")?
-        .retain(|id, _| id.parse::<u64>().is_ok_and(|id| stage.child.contains(&id)));
-    render(Template::ShiyuInfo, &input, None).await
+    let zones = input["zone"].as_object_mut().context("missing zones")?;
+    zones.retain(|id, _| id.parse::<u64>().is_ok_and(|id| stage.child.contains(&id)));
+    ensure!(!zones.is_empty(), "Shiyu stage 5 has no rooms");
+    season_album(Template::ShiyuInfo, &input).await
 }
 
 #[cfg(test)]
@@ -387,16 +589,215 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn recursively_finds_images_including_hard_mode_and_deduplicates() {
-        let input = json!({"list": [{"icon": "https://example.org/a.webp"}],
-            "hard_list": [{"nested": ["https://example.org/b.png", "https://example.org/a.webp"]}],
-            "text": "png", "local": "images/local.png", "other": "https://example.org/file.json"});
+    fn portraits_with_equal_basenames_are_isolated_and_deduplicated_by_url() {
+        let a = "https://example.org/1/avatar.webp";
+        let b = "https://example.org/2/avatar.webp";
+        let mut input = json!({"list":[{"role_square_url":a}],
+            "hard_list":[{"role_square_url":b},{"role_square_url":a}],
+            "icon":"https://example.org/unused.png","nick_name":"https://example.org/text.png"});
         let mut urls = BTreeSet::new();
-        image_urls(&input, &mut urls);
+        prepare_portraits(&mut input, &mut urls);
+        assert_eq!(urls.into_iter().collect::<Vec<_>>(), [a, b]);
+        assert_ne!(image_filename(a), image_filename(b));
+        assert_eq!(input["list"][0]["role_square_url"], image_filename(a));
+        assert_eq!(input["hard_list"][0]["role_square_url"], image_filename(b));
+        assert_eq!(input["hard_list"][1]["role_square_url"], image_filename(a));
+        assert!(image_filename("https://example.org/a.webp?t=1").ends_with(".webp"));
+    }
+
+    #[tokio::test]
+    async fn shiyu_portraits_are_optional_and_only_affect_their_own_room() {
+        let cache = tempfile::tempdir().unwrap();
+        let first = "https://example.org/a/monster.webp";
+        let second = "https://example.org/b/monster.webp";
+        let zone = |name: &str, image: &str| {
+            json!({
+                "name":name, "layer_buff":{}, "selectable_buff":{},
+                "layer_room":{"1":{"monster_icon":"https://example.org/unused.webp",
+                    "monster_list":{"1":{"name":name, "image":image,
+                        "element":{"fire":1,"ice":-1},
+                        "stats":{"hp":1234567,"attack":1000,"defence":900}
+                    }}
+                }}
+            })
+        };
+        let season = |url: &str| {
+            json!({
+                "id":1, "name":"Test", "begin_time":"Preview", "end_time":"",
+                "zone":{"1":zone("Room 1", url), "2":zone("Room 2", second)}
+            })
+        };
+
+        fs::write(cache.path().join(image_filename(first)), b"invalid image")
+            .await
+            .unwrap();
+        let path = cache.path().join(image_filename(second));
+        let input = season(first);
         assert_eq!(
-            urls.into_iter().collect::<Vec<_>>(),
-            ["https://example.org/a.webp", "https://example.org/b.png"]
+            shiyu_monster_urls(&input),
+            BTreeSet::from([first.into(), second.into()])
         );
+        fs::write(&path, include_bytes!("../image/da.webp"))
+            .await
+            .unwrap();
+        let dir = stage_template(Template::ShiyuInfo, &input, None, cache.path())
+            .await
+            .unwrap();
+        let cards = album_pipeline(dir.path()).await.unwrap();
+        assert_eq!(cards.len(), 2);
+
+        // A different aspect ratio must not move the text or resize the card.
+        fs::write(&path, include_bytes!("../image/star-icon.png"))
+            .await
+            .unwrap();
+        let without = season("");
+        let dir = stage_template(Template::ShiyuInfo, &without, None, cache.path())
+            .await
+            .unwrap();
+        let updated = album_pipeline(dir.path()).await.unwrap();
+        assert_eq!(cards[1][16..24], updated[1][16..24], "PNG dimensions");
+        assert_eq!(
+            fs::read(&path).await.unwrap(),
+            include_bytes!("../image/star-icon.png").as_slice(),
+            "the shared cache should retain the original artwork"
+        );
+        assert!(
+            cards[0] == updated[0],
+            "invalid image should behave like an absent image"
+        );
+        assert!(
+            cards[1] != updated[1],
+            "the second portrait should be visible"
+        );
+    }
+
+    #[tokio::test]
+    async fn deadly_info_skips_boss_portraits_even_when_cached() {
+        let cache = tempfile::tempdir().unwrap();
+        let url = "https://example.org/boss.webp";
+        let name = image_filename(url);
+        fs::write(cache.path().join(&name), include_bytes!("../image/da.webp"))
+            .await
+            .unwrap();
+        let input = json!({"modes":[{"zone":{"1":{"layer_room":{"1":{
+            "monster_list":{"1":{"name":"Boss","image":url}}
+        }}}}}]});
+        let dir = stage_template(Template::DeadlyInfo, &input, None, cache.path())
+            .await
+            .unwrap();
+        let staged = fs::read(dir.path().join("input.json")).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&staged).unwrap(), input);
+        assert!(
+            !dir.path()
+                .join("images")
+                .join(format!("{name}.uri"))
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn deadly_album_starts_with_shared_buffs_then_normal_and_hard_rooms() {
+        let zone = |name: &str, stage: u32, lines: usize| {
+            json!({
+                "stage_num":stage,"name":name,"monster_level":70,
+                "layer_room":{"1":{"monster_list":{"1":{
+                    "id":1,"name":name,"image":"",
+                    "element":{"fire":1,"ice":-1,"electric":0,"ether":0,"physical":0},
+                    "stats":{"hp":1234567,"attack":1000,"defence":900,"stun":0,"attribute_infliction":0}
+                }}}},
+                "layer_buff":{"1":{"title":"","desc":"· Effect\n".repeat(lines)}},
+                "selectable_buff":{"1":{"title":"First","desc":"· Shared buff"}}
+            })
+        };
+        let mut detail: BossSeasonDetail = serde_json::from_value(json!({
+            "name":"Trial","id":690521,"priority":9,
+            "modes":[
+                {"id":690522,"zone_type":1002,"zone":{"1":zone("Hard",1,14)}},
+                {"id":690521,"zone_type":1001,"zone":{"1":zone("Second",2,7),"2":zone("First",1,1)}}
+            ]
+        }))
+        .unwrap();
+        let cards = deadly_info(&detail, "2026-12-18", "2027-01-01")
+            .await
+            .unwrap();
+        assert_eq!(cards.len(), 4);
+        let dimension = |card: &[u8], offset: usize| {
+            u32::from_be_bytes(card[offset..offset + 4].try_into().unwrap())
+        };
+        for card in &cards {
+            assert!((1511..=1513).contains(&dimension(card, 16)));
+        }
+        assert!(dimension(&cards[0], 20) < dimension(&cards[1], 20));
+        assert!(dimension(&cards[1], 20) < dimension(&cards[2], 20));
+        assert!(dimension(&cards[2], 20) < dimension(&cards[3], 20));
+        // Changing one shared buff must only change the first page.
+        for mode in &mut detail.modes {
+            for room in mode.zone.values_mut() {
+                room.selectable_buff.get_mut("1").unwrap().desc = "Different buff".into();
+            }
+        }
+        let updated = deadly_info(&detail, "2026-12-18", "2027-01-01")
+            .await
+            .unwrap();
+        assert!(cards[0] != updated[0]);
+        assert!(cards[1..] == updated[1..]);
+
+        detail.modes.truncate(1);
+        detail.modes[0]
+            .zone
+            .get_mut("1")
+            .unwrap()
+            .selectable_buff
+            .clear();
+        assert_eq!(
+            deadly_info(&detail, "Бета-превью", "").await.unwrap().len(),
+            1
+        );
+        detail.modes.clear();
+        assert!(deadly_info(&detail, "", "").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn shiyu_album_keeps_room_effects_but_omits_shared_scoring_rules() {
+        let room = |name: &str| {
+            json!({
+                "name":name, "stage_num":5, "monster_level":70,
+                "layer_room":{"1":{"monster_list":{"1":{
+                    "id":1, "name":"Boss", "image":"",
+                    "element":{"fire":1,"ice":-1,"electric":0,"ether":0,"physical":0},
+                    "stats":{"hp":1234567,"attack":1000,"defence":900,"stun":0,"attribute_infliction":0}
+                }}}},
+                "layer_buff":{
+                    "62001001":{"title":"","desc":"DMG Score and Elimination Score. Total score cap: 50,000."},
+                    "62001631":{"title":"Room effect","desc":"Gain bonus DMG when scoring a critical hit."}
+                }
+            })
+        };
+        let mut detail: SeasonDetail = serde_json::from_value(json!({
+            "id":62063,"name":"Critical Node","priority":1,
+            "begin_time":"2026-12-11","end_time":"2026-12-25",
+            "zone":{
+                "5":{"name":"Critical Node","stage_num":5,"monster_level":70,"child":[53,51,52]},
+                "42":room("Other stage"),"51":room("Room 2"),"52":room("Room 3"),"53":room("Room 1")
+            }
+        }))
+        .unwrap();
+        let cards = shiyu_info(&detail).await.unwrap();
+        assert_eq!(cards.len(), 3);
+        for card in &cards {
+            let width = u32::from_be_bytes(card[16..20].try_into().unwrap());
+            assert!((1511..=1513).contains(&width));
+        }
+
+        for zone in detail.zone.values_mut() {
+            zone.layer_buff.remove("62001001");
+        }
+        detail.zone.get_mut("51").unwrap().layer_buff.clear();
+        let edited = shiyu_info(&detail).await.unwrap();
+        // Only Room 2 lost an actual effect, even though all three shared the same text.
+        assert!(cards[0] == edited[0]);
+        assert!(cards[1] != edited[1]);
+        assert!(cards[2] == edited[2]);
     }
 
     #[tokio::test]

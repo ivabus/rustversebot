@@ -32,11 +32,12 @@ async function openPage(search, groups = [-55, -44]) {
 test("private and stale history links wait for an explicit group selection", async () => {
   for (const suffix of ["", "&chat=22222222", "&chat=-999"]) {
     const { requests, elements, params } = await openPage("?uid=150000001&kind=shiyu_defense" + suffix);
-    assert.deepEqual(requests, ["/api/chats", "/api/users/150000001/history"]);
+    assert.deepEqual(requests, ["/api/chats", "/api/users/150000001/history?kind=shiyu_defense"]);
     assert.equal(params.has("chat"), false);
     assert.equal(params.get("uid"), "150000001");
     elements.type.value = "deadly_assault";
     elements.type.onchange();
+    assert.equal(requests.at(-1), "/api/users/150000001/history?kind=deadly_assault");
     assert.equal(requests.some(path => path.includes("/leaderboard/")), false);
     elements.chat.value = "-44";
     elements.chat.onchange();
@@ -51,5 +52,5 @@ test("group links select their group and the players page defaults to the first 
   const index = await openPage("");
   assert.equal(index.requests[1], "/api/chats/-55/leaderboard/deadly_assault");
   const empty = await openPage("?uid=150000001", []);
-  assert.deepEqual(empty.requests, ["/api/chats", "/api/users/150000001/history"]);
+  assert.deepEqual(empty.requests, ["/api/chats", "/api/users/150000001/history?kind=deadly_assault"]);
 });

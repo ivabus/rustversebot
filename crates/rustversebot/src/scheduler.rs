@@ -354,21 +354,21 @@ pub struct FetchSummary {
 }
 
 impl FetchSummary {
-    fn record(&mut self, result: anyhow::Result<FetchOutcome>) {
+    fn record(&mut self, result: anyhow::Result<FetchOutcome>, registrations: usize) {
         match result {
-            Ok(FetchOutcome::Complete) => self.complete += 1,
+            Ok(FetchOutcome::Complete) => self.complete += registrations,
             Ok(FetchOutcome::Partial { error, .. }) => {
-                self.partial += 1;
+                self.partial += registrations;
                 if let Some(error) = error
                     && !matches!(error, HoyoverseError::DataNotPublic)
                 {
                     self.first_error.get_or_insert_with(|| error.into());
                 }
             }
-            Ok(FetchOutcome::NotPublic) => self.not_public += 1,
-            Ok(FetchOutcome::NoResults) => self.no_results += 1,
+            Ok(FetchOutcome::NotPublic) => self.not_public += registrations,
+            Ok(FetchOutcome::NoResults) => self.no_results += registrations,
             Err(error) => {
-                self.failed += 1;
+                self.failed += registrations;
                 self.first_error.get_or_insert(error);
             }
         }
@@ -378,11 +378,13 @@ impl FetchSummary {
 /// Count each registration once, even if only one mode succeeded.
 pub async fn fetch_all_users(cookie: &str, db: &Db) -> anyhow::Result<FetchSummary> {
     let client = rustverse::client::zzz::ZZZClient::from_cookie_string(cookie)?;
-    let users = db.get_all_users().await?;
+    let mut users = db.get_all_users().await?;
+    users.sort_unstable_by(|a, b| a.uid.cmp(&b.uid));
 
     let mut summary = FetchSummary::default();
-    for user in &users {
-        summary.record(fetch_one_inner(&client, &user.uid, Some(user), db).await);
+    for registrations in users.chunk_by(|a, b| a.uid == b.uid) {
+        let result = fetch_one_inner(&client, &registrations[0].uid, registrations, db).await;
+        summary.record(result, registrations.len());
     }
 
     log::info!(
@@ -400,14 +402,14 @@ pub async fn fetch_all_users(cookie: &str, db: &Db) -> anyhow::Result<FetchSumma
 /// Fetch both modes for a registered or unregistered UID.
 pub async fn fetch_single_user(cookie: &str, uid: &str, db: &Db) -> anyhow::Result<FetchOutcome> {
     let client = rustverse::client::zzz::ZZZClient::from_cookie_string(cookie)?;
-    fetch_one_inner(&client, uid, None, db).await
+    fetch_one_inner(&client, uid, &[], db).await
 }
 
 #[tracing::instrument(target = "rustverse::bot", name = "player.fetch", skip_all, err)]
 async fn fetch_one_inner(
     client: &rustverse::client::zzz::ZZZClient,
     uid: &str,
-    registration: Option<&crate::db::UserRow>,
+    registrations: &[crate::db::UserRow],
     db: &Db,
 ) -> anyhow::Result<FetchOutcome> {
     let da = match retry_hoyolab(|| client.get_deadly_assault(uid, None, "1")).await {
@@ -438,11 +440,12 @@ async fn fetch_one_inner(
                 .await?;
                 if let Some(ref nick) = data.nick_name
                     && !nick.is_empty()
-                    && let Some(user) = registration
-                    && user.nickname.is_none()
                 {
-                    db.add_user(user.chat_id, user.telegram_user_id, uid, Some(nick))
-                        .await?;
+                    for user in registrations {
+                        if user.nickname.as_deref().is_none_or(str::is_empty) {
+                            db.fill_nickname(user, nick).await?;
+                        }
+                    }
                 }
             }
             Ok(has_result)
@@ -596,30 +599,22 @@ async fn announce_next_season(
         .transpose()?
         .map(|t| moscow_date(t.to_utc()))
         .unwrap_or_else(|| "—".into());
-    let (png, template) = match kind {
-        "deadly_assault" => {
-            let detail = state.nanoka.get_boss_detail_resolved(id, None).await?;
-            (
-                rustverse_images::deadly_info(&detail, &begin, &end).await?,
-                "deadly_info_announcement",
-            )
-        }
-        "shiyu_defense" => {
-            let nanoka::types::AnySeasonDetail::Shiyu(mut detail) =
-                state.nanoka.get_detail_resolved(id).await?
-            else {
-                anyhow::bail!("Nanoka returned a non-Shiyu detail for season {id}");
-            };
-            detail.begin_time = Some(begin);
-            detail.end_time = Some(end);
-            (
-                rustverse_images::shiyu_info(&detail).await?,
-                "shiyu_info_announcement",
-            )
-        }
+    let (mode, template) = match kind {
+        "deadly_assault" => (
+            nanoka::types::EndgameType::DeadlyAssault,
+            "deadly_info_announcement",
+        ),
+        "shiyu_defense" => (
+            nanoka::types::EndgameType::ShiyuDefence,
+            "shiyu_info_announcement",
+        ),
         _ => anyhow::bail!("unknown season type {kind}"),
     };
-    let caption = serde_json::json!({"season_id": id, "starts_at": moscow_time(starts_at)});
+    let cards = handlers::seasons::render_season(&state.nanoka, mode, id, &begin, &end).await?;
+    let caption = state.templates.render(
+        template,
+        &serde_json::json!({"season_id": id, "starts_at": moscow_time(starts_at)}),
+    )?;
     let sender = BotTemplateSender::new(bot, &state.templates);
     for chat in pending_chats {
         for attempt in 0..settings.retry_attempts {
@@ -627,12 +622,7 @@ async fn announce_next_season(
                 return Ok(());
             }
             match sender
-                .send_photo(
-                    ChatId(chat),
-                    InputFile::memory(png.clone()),
-                    template,
-                    &caption,
-                )
+                .send_season_cards(ChatId(chat), &cards, Some(&caption))
                 .await
             {
                 Ok(_) => {
@@ -817,14 +807,21 @@ mod tests {
         let uid = "990000001";
         assert!(rustverse::client::server::detect_server(uid).is_none());
         db.add_user(-44, 1, uid, None).await.unwrap();
+        db.add_user(-45, 2, uid, None).await.unwrap();
         let cookie = "ltuid_v2=1; ltoken_v2=test; ltmid_v2=2";
         let error = fetch_single_user(cookie, uid, &db).await.unwrap_err();
         assert!(matches!(
             error.downcast_ref::<HoyoverseError>(),
             Some(HoyoverseError::InvalidUid)
         ));
+        let start = tokio::time::Instant::now();
         let summary = fetch_all_users(cookie, &db).await.unwrap();
-        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.failed, 2);
+        // Both registrations share one set of retries and request delays.
+        let elapsed = start.elapsed();
+        let start = tokio::time::Instant::now();
+        fetch_single_user(cookie, uid, &db).await.unwrap_err();
+        assert_eq!(elapsed, start.elapsed());
         assert_eq!(summary.not_public, 0);
         assert_eq!(summary.no_results, 0);
         assert!(matches!(
@@ -887,7 +884,7 @@ mod tests {
             fetch_outcome(Err(DataNotPublic), Err(DataNotPublic)),
             fetch_outcome(Ok(false), Ok(false)),
         ] {
-            summary.record(result.map_err(Into::into));
+            summary.record(result.map_err(Into::into), 1);
         }
         assert_eq!(summary.complete, 1);
         assert_eq!(summary.partial, 2);

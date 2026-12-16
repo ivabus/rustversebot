@@ -10,6 +10,19 @@ permissions:
   contents: read
 
 jobs:
+  linux:
+    name: Linux and web tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test crates/rustversebot/web/app.test.js
+      - run: rustup toolchain install stable --profile minimal
+      # The macOS job exercises the real Typst and resvg binaries.
+      - run: cargo +stable test --release --workspace --exclude rustverse_images --locked
+
   rust:
     name: fmt, clippy, and tests (aarch64-darwin)
     runs-on: macos-26

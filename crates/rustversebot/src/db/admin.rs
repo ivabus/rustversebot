@@ -41,7 +41,7 @@ pub(crate) struct SessionTurn {
 impl Db {
     #[tracing::instrument(target = "rustverse::bot", name = "db.observe_chat", skip_all, err)]
     pub(crate) async fn observe_chat(&self, chat: i64, title: Option<&str>) -> Result<()> {
-        self.connection.execute(
+        self.connection.lock().await.execute(
             "INSERT INTO chat_features(chat_id,title) VALUES(?1,?2)
              ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title WHERE title IS NOT excluded.title",
             params![chat,title]).await?;
@@ -54,7 +54,8 @@ impl Db {
             AiFeature::Prompt => "SELECT prompt FROM chat_features WHERE chat_id=?1",
             AiFeature::Diff => "SELECT diff FROM chat_features WHERE chat_id=?1",
         };
-        let mut rows = self.connection.query(sql, [chat]).await?;
+        let conn = self.connection.lock().await;
+        let mut rows = conn.query(sql, [chat]).await?;
         Ok(rows
             .next()
             .await?
@@ -81,7 +82,11 @@ impl Db {
                 ON CONFLICT(chat_id) DO UPDATE SET diff=excluded.diff"
             }
         };
-        self.connection.execute(sql, params![chat, enabled]).await?;
+        self.connection
+            .lock()
+            .await
+            .execute(sql, params![chat, enabled])
+            .await?;
         Ok(())
     }
 
@@ -92,8 +97,8 @@ impl Db {
         err
     )]
     pub(crate) async fn has_diff_subscribers(&self) -> Result<bool> {
-        let mut rows = self
-            .connection
+        let conn = self.connection.lock().await;
+        let mut rows = conn
             .query(
                 "SELECT 1 FROM users JOIN chat_features USING(chat_id) WHERE diff=1 LIMIT 1",
                 (),
@@ -104,7 +109,8 @@ impl Db {
 
     #[tracing::instrument(target = "rustverse::bot", name = "db.admin_chats", skip_all, err)]
     pub(crate) async fn admin_chats(&self) -> Result<Vec<ChatSettings>> {
-        let mut rows = self.connection.query(
+        let conn = self.connection.lock().await;
+        let mut rows = conn.query(
             "WITH players AS (SELECT chat_id,count(*) AS n FROM users GROUP BY chat_id),
              chats AS (SELECT chat_id FROM players UNION SELECT chat_id FROM chat_features
                        UNION SELECT chat_id FROM prompt_turns WHERE expires_at>unixepoch())
@@ -132,7 +138,8 @@ impl Db {
         limit: i64,
     ) -> Result<Vec<SessionSummary>> {
         // Once a parent expires, its surviving children become separate visible roots.
-        let mut rows = self.connection.query(
+        let conn = self.connection.lock().await;
+        let mut rows = conn.query(
             "WITH RECURSIVE tree(chat_id,root,message_id,topic_id,expiry) AS (
                 SELECT t.chat_id,t.message_id,t.message_id,t.topic_id,t.expires_at FROM prompt_turns t
                 WHERE t.expires_at>unixepoch() AND (?1 IS NULL OR t.chat_id=?1)
@@ -162,7 +169,8 @@ impl Db {
 
     #[tracing::instrument(target = "rustverse::bot", name = "db.admin_turns", skip_all, err)]
     pub(crate) async fn admin_turns(&self, chat: i64, root: i32) -> Result<Vec<SessionTurn>> {
-        let mut rows = self.connection.query(
+        let conn = self.connection.lock().await;
+        let mut rows = conn.query(
             "WITH RECURSIVE thread(message_id,topic_id) AS (
                 SELECT message_id,topic_id FROM prompt_turns WHERE chat_id=?1 AND message_id=?2 AND expires_at>unixepoch()
                 UNION ALL SELECT c.message_id,c.topic_id FROM thread t JOIN prompt_turns c
@@ -192,6 +200,8 @@ mod tests {
     async fn v13_upgrade_preserves_registered_chats_and_new_chats_opt_in() {
         let db = Db::new_test().await.unwrap();
         db.connection
+            .lock()
+            .await
             .execute_batch(
                 "DROP TABLE chat_features; DROP INDEX prompt_turns_parent;
                  ALTER TABLE prompt_turns DROP COLUMN session_id;
@@ -221,7 +231,7 @@ mod tests {
     #[tokio::test]
     async fn expired_parent_removes_its_text_and_promotes_surviving_replies() {
         let db = Db::new_test().await.unwrap();
-        db.connection.execute_batch(
+        db.connection.lock().await.execute_batch(
             "INSERT INTO prompt_turns(chat_id,message_id,parent_id,question,answer,expires_at) VALUES
              (-1,1,NULL,'expired','expired',unixepoch()), (-1,2,1,'active','answer',unixepoch()+60);"
         ).await.unwrap();

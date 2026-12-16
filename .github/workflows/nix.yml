@@ -30,9 +30,10 @@ jobs:
           nix run .#attic -- use "$ATTIC_CACHE"
       - name: Build cached Cargo dependencies
         run: nix build .#cargoArtifacts --out-link result-deps --print-build-logs
-      - name: Push Cargo dependency closure to Attic
-        run: nix run .#attic -- push "$ATTIC_CACHE" ./result-deps
-      - name: Build bot
-        run: nix build .#rustversebot --print-build-logs
+      - parallel:
+        - name: Push Cargo dependency closure to Attic
+          run: nix run .#attic -- push "$ATTIC_CACHE" ./result-deps
+        - name: Build bot
+          run: nix build .#rustversebot --print-build-logs
       - name: Push bot closure to Attic
         run: nix run .#attic -- push "$ATTIC_CACHE" ./result

@@ -7,7 +7,7 @@
 use crate::BotState;
 use axum::{
     Json, Router,
-    extract::{MatchedPath, Path, Request, State},
+    extract::{MatchedPath, Path, Query, Request, State},
     http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::get,
@@ -138,11 +138,18 @@ async fn leaderboard(
     Ok(Json(state.db.web_leaderboard(chat_id, kind).await?))
 }
 
+#[derive(serde::Deserialize)]
+struct HistoryQuery {
+    kind: Option<String>,
+}
+
 async fn history(
     State(state): State<Arc<BotState>>,
     Path(uid): Path<String>,
+    Query(query): Query<HistoryQuery>,
 ) -> Result<impl IntoResponse, PublicApiError> {
     validate_uid(&uid)?;
+    let kind = query.kind.as_deref().map(validated_kind).transpose()?;
     let zone = match rustverse::client::server::detect_server(&uid) {
         Some("prod_gf_eu") => Some(crate::season_time::EUROPE_SERVER),
         Some("prod_gf_us") => chrono::FixedOffset::west_opt(5 * 3600),
@@ -151,7 +158,7 @@ async fn history(
     };
     let history = state
         .db
-        .web_history(&uid, MAX_HISTORY_ENTRIES)
+        .web_history(&uid, kind, MAX_HISTORY_ENTRIES)
         .await?
         .into_iter()
         .map(|entry| {
@@ -308,6 +315,14 @@ mod tests {
             ),
             ("/api/users/12345/history", StatusCode::BAD_REQUEST),
             ("/api/users/123456789/history", StatusCode::OK),
+            (
+                "/api/users/123456789/history?kind=deadly_assault",
+                StatusCode::OK,
+            ),
+            (
+                "/api/users/123456789/history?kind=invalid",
+                StatusCode::BAD_REQUEST,
+            ),
             ("/missing", StatusCode::NOT_FOUND),
         ] {
             let response = app

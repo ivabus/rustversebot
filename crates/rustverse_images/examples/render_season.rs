@@ -1,8 +1,5 @@
 use anyhow::Context;
-use nanoka::{
-    NanokaClient,
-    types::{AnySeasonDetail, EndgameType},
-};
+use nanoka::{NanokaClient, calendar::indexed_season, types::AnySeasonDetail};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -22,30 +19,37 @@ async fn main() -> anyhow::Result<()> {
         .get_detail_resolved(season_id)
         .await
         .with_context(|| format!("fetching resolved season {season_id}"))?;
-    let png = match detail {
-        AnySeasonDetail::Shiyu(detail) => rustverse_images::shiyu_info(&detail).await?,
+    let kind = detail.endgame_type();
+    let id = season_id.to_string();
+    let seasons = client.get_seasons_by_type(kind).await?;
+    let season = seasons
+        .get(&id)
+        .and_then(|meta| indexed_season(&id, meta, kind, meta.sort))
+        .context("season metadata is missing or invalid")?;
+    let (begin, end) = rustverse_images::season_dates(&season);
+    let cards = match detail {
+        AnySeasonDetail::Shiyu(mut detail) => {
+            detail.begin_time = Some(begin);
+            detail.end_time = Some(end);
+            rustverse_images::shiyu_info(&detail).await?
+        }
         AnySeasonDetail::Boss(detail) => {
-            let seasons = client
-                .get_seasons_by_type(EndgameType::DeadlyAssault)
-                .await
-                .context("fetching Deadly Assault season index")?;
-            let meta = seasons
-                .get(&season_id.to_string())
-                .context("season metadata is missing")?;
-            let begin = meta
-                .live_begin
-                .as_deref()
-                .or(meta.begin.as_deref())
-                .context("season start is missing")?;
-            let end = meta
-                .live_end
-                .as_deref()
-                .or(meta.end.as_deref())
-                .context("season end is missing")?;
-            rustverse_images::deadly_info(&detail, begin, end).await?
+            rustverse_images::deadly_info(&detail, &begin, &end).await?
         }
     };
-    std::fs::write(&output, png).with_context(|| format!("writing {output}"))?;
-    println!("{output}");
+    let output = std::path::Path::new(&output);
+    let stem = output
+        .file_stem()
+        .context("invalid output path")?
+        .to_string_lossy();
+    for (index, png) in cards.into_iter().enumerate() {
+        let path = if index == 0 {
+            output.to_owned()
+        } else {
+            output.with_file_name(format!("{stem}-{:02}.png", index + 1))
+        };
+        std::fs::write(&path, png).with_context(|| format!("writing {}", path.display()))?;
+        println!("{}", path.display());
+    }
     Ok(())
 }

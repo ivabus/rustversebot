@@ -100,8 +100,8 @@ async function loadHistory(uid) {
   updateUrl();
   message("Загрузка истории…");
   try {
-    const data = await get("/api/users/" + uid + "/history");
-    if (request === historyRequest) draw(data.filter(entry => entry.endgame_type === kind.value));
+    const data = await get("/api/users/" + uid + "/history?kind=" + kind.value);
+    if (request === historyRequest) draw(data);
   } catch { if (request === historyRequest) message("Не удалось загрузить историю."); }
 }
 

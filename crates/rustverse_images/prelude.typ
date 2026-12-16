@@ -1,10 +1,38 @@
-#let conf(mode: none, size: none, doc) = {
+#let season_dates(input) = {
+  if input.end_time == "" {
+    input.begin_time
+  } else {
+    [#input.begin_time.split(" ").first() - #input.end_time.split(" ").first()]
+  }
+}
+
+#let affinities(elements, stacked: true) = {
+  let weak = elements.filter(x => x == 1).keys()
+  let resist = elements.filter(x => x == -1).keys()
+  let weakness = if weak.len() > 0 { [Weakness: #weak.join(", ")] }
+  let resistance = if resist.len() > 0 { [Resistance: #resist.join(", ")] }
+  if stacked {
+    weakness
+    if weakness != none and resistance != none { linebreak() }
+    resistance
+  } else if weakness != none or resistance != none {
+    columns(2)[#weakness#colbreak()#resistance]
+  }
+}
+
+#let conf(mode: none, size: none, numbered: false, doc) = {
   set text(font: "inpin hongmengti", fill: white)
   set page(
     height: auto,
     width: if size == "big" { 20cm } else if size == "medium" { 12cm } else { 10cm },
     margin: 0.5cm,
-    footer: align(right + horizon)[#text(size: 9pt, fill: white.transparentize(50%))[\@rustversebot]],
+    footer: align(right + horizon)[
+      #set text(size: 9pt, fill: white.transparentize(50%))
+      #if numbered {
+        context counter(page).display("1 / 1", both: true)
+        h(1fr)
+      }#text[\@rustversebot]
+    ],
     fill: rgb(
       16,
       16,

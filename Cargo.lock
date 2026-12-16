@@ -2833,6 +2833,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.19",
  "tokio",
  "tracing",
@@ -2874,11 +2875,13 @@ name = "rustverse_images"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "nanoka",
  "reqwest 0.12.28",
  "rustverse",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",

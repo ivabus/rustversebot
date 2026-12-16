@@ -82,7 +82,7 @@ async fn cached_report(
 
 fn report_version(row: &Revision) -> String {
     use std::fmt::Write;
-    let mut version = rustverse_ai::prompt_version().to_owned();
+    let mut version = format!("{}/endpoint-assets-v1", rustverse_ai::prompt_version());
     for agent in &row.agents {
         write!(version, "/{}", agent.id).unwrap();
         for member in agent.changed_members() {

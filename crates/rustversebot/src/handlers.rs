@@ -1,15 +1,16 @@
-use crate::season_time::{EUROPE_SERVER, display_wall_time, moscow_date, moscow_time};
+pub(crate) mod seasons;
+use seasons::{
+    cmd_endgame, cmd_endgame_pair, cmd_status, handle_endgame_callback, parse_endgame_callback,
+};
+
+use crate::season_time::{EUROPE_SERVER, display_wall_time};
 use crate::telegram_trace::TraceRequest;
-use chrono::{DateTime, Utc};
-use nanoka::types::{EndgameType, SeasonMeta};
+use nanoka::calendar::SeasonPosition;
 use rustverse::models::zzz::ZZZShiyuDefense;
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 use teloxide::{
     prelude::*,
-    types::{
-        InlineKeyboardButton, InlineKeyboardMarkup, InputFile, InputMedia, InputMediaPhoto,
-        ParseMode,
-    },
+    types::{InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Me},
 };
 
 use crate::BotState;
@@ -34,7 +35,7 @@ pub async fn command_handler(
     state: Arc<BotState>,
 ) -> anyhow::Result<()> {
     let chat_id = msg.chat.id;
-    let message_id = msg.id;
+    let address = crate::agent::MessageAddress::from(&msg);
     if let Err(error) = state.db.observe_chat(chat_id.0, msg.chat.title()).await {
         log::warn!("Could not update the chat directory: {error:#}");
     }
@@ -128,245 +129,34 @@ pub async fn command_handler(
         Command::Uids => cmd_uids(&bot, chat_id, &state).await,
     }?;
 
-    // Delete the command message to keep chats clean
-    let _ = bot.delete_message(chat_id, message_id).traced().await;
-
-    Ok(())
-}
-
-use nanoka::calendar::{
-    IndexedSeason, SeasonPosition, current_live_season, endgame_index_sort, indexed_season,
-    select_indexed_season,
-};
-
-fn position_labels(position: SeasonPosition) -> (&'static str, &'static str) {
-    match position {
-        SeasonPosition::Previous => ("previous", "Предыдущий сезон"),
-        SeasonPosition::Current => ("current", "Текущий сезон"),
-        SeasonPosition::Next => ("next", "Следующий сезон"),
+    if !state.prompts.needs_question(address) {
+        let _ = bot
+            .delete_message(chat_id, address.message_id)
+            .traced()
+            .await;
     }
+
+    Ok(())
 }
 
-fn indexed_season_end(season: &IndexedSeason) -> String {
-    season
-        .ends_at
-        .map(moscow_date)
-        .unwrap_or_else(|| "—".into())
+pub fn is_missing_detail_command(msg: Message, me: Me) -> bool {
+    missing_detail_kind(msg.text(), me.username()).is_some()
 }
 
-fn indexed_season_date(season: &IndexedSeason) -> String {
-    moscow_date(season.starts_at)
+pub fn is_missing_endgame_command(msg: Message, me: Me) -> bool {
+    bare_command(msg.text(), me.username()).is_some_and(|s| s.eq_ignore_ascii_case("/endgame"))
 }
 
-async fn endgame_season_index(
-    endgame_type: EndgameType,
-    state: &BotState,
-) -> anyhow::Result<HashMap<String, SeasonMeta>> {
-    Ok(state.nanoka.get_seasons_by_type(endgame_type).await?)
-}
-
-async fn available_endgame_seasons(
-    endgame_type: EndgameType,
-    state: &BotState,
-) -> anyhow::Result<Vec<IndexedSeason>> {
-    let seasons = endgame_season_index(endgame_type, state).await?;
-    Ok(endgame_picker_seasons(&seasons, endgame_type, Utc::now()))
-}
-
-fn endgame_picker_seasons(
-    seasons: &HashMap<String, SeasonMeta>,
-    endgame_type: EndgameType,
-    now: DateTime<Utc>,
-) -> Vec<IndexedSeason> {
-    let mut available = seasons
-        .iter()
-        .filter_map(|(id, meta)| {
-            indexed_season(id, meta, endgame_type, endgame_index_sort(endgame_type))
-        })
-        .collect::<Vec<_>>();
-    // Nanoka keeps six-digit IDs for consecutive live Deadly Assault seasons.
-    // Only an official live period distinguishes them from beta previews.
-    let Some((current_id, current_sequence)) =
-        current_live_season(&available, now).map(|season| (season.id, season.sequence_id))
-    else {
-        return Vec::new();
-    };
-    available.retain(|season| season.id == current_id || season.sequence_id > current_sequence);
-    available.sort_by_key(|season| (season.sequence_id, season.id));
-    available
-}
-
-async fn find_endgame_season(
-    endgame_type: EndgameType,
-    id: u64,
-    state: &BotState,
-) -> anyhow::Result<Option<IndexedSeason>> {
-    Ok(available_endgame_seasons(endgame_type, state)
-        .await?
-        .into_iter()
-        .find(|season| season.id == id))
-}
-
-fn endgame_status(is_current: bool, season: &IndexedSeason) -> &'static str {
-    if is_current {
-        "live"
-    } else if season.is_preview {
-        "test"
-    } else {
-        "upcoming"
+fn bare_command<'a>(text: Option<&'a str>, username: &str) -> Option<&'a str> {
+    let mut parts = text?.split_whitespace();
+    let token = parts.next()?;
+    if parts.next().is_some() {
+        return None;
     }
-}
-
-async fn endgame_season_keyboard(
-    endgame_type: EndgameType,
-    state: &BotState,
-) -> anyhow::Result<InlineKeyboardMarkup> {
-    let seasons = available_endgame_seasons(endgame_type, state).await?;
-    let current_id = seasons.first().map(|season| season.id);
-    let rows: Vec<_> = seasons
-        .into_iter()
-        .map(|season| {
-            vec![InlineKeyboardButton::callback(
-                format!(
-                    "{} · {} · {}",
-                    season.id,
-                    indexed_season_date(&season),
-                    endgame_status(current_id == Some(season.id), &season)
-                ),
-                format!(
-                    "endgame:season:{}:{}",
-                    endgame_callback_kind(endgame_type),
-                    season.id
-                ),
-            )]
-        })
-        .collect();
-    Ok(InlineKeyboardMarkup::new(rows))
-}
-
-async fn cmd_endgame(bot: &Bot, chat_id: ChatId, id: &str, state: &BotState) -> anyhow::Result<()> {
-    let id = id.parse::<u64>().ok();
-    let endgame_type = id.and_then(EndgameType::from_id);
-    let Some((id, endgame_type)) = id.zip(endgame_type) else {
-        BotTemplateSender::new(bot, &state.templates)
-            .send_message(chat_id, "endgame_unavailable", &())
-            .await?;
-        return Ok(());
-    };
-    let Some(season) = find_endgame_season(endgame_type, id, state).await? else {
-        BotTemplateSender::new(bot, &state.templates)
-            .send_message(chat_id, "endgame_unavailable", &())
-            .await?;
-        return Ok(());
-    };
-    send_endgame_info(bot, chat_id, endgame_type, &season, state).await
-}
-
-async fn send_endgame_info(
-    bot: &Bot,
-    chat_id: ChatId,
-    endgame_type: EndgameType,
-    season: &IndexedSeason,
-    state: &BotState,
-) -> anyhow::Result<()> {
-    let id = season.id;
-    let png = match endgame_type {
-        EndgameType::DeadlyAssault => {
-            let detail = state.nanoka.get_boss_detail_resolved(id, None).await?;
-            let end = indexed_season_end(season);
-            rustverse_images::deadly_info(&detail, &indexed_season_date(season), &end).await?
-        }
-        EndgameType::ShiyuDefence => {
-            let detail = state.nanoka.get_detail_resolved(id).await?;
-            let nanoka::types::AnySeasonDetail::Shiyu(mut detail) = detail else {
-                anyhow::bail!("Nanoka returned a non-Shiyu detail for season {id}");
-            };
-            detail.begin_time = Some(indexed_season_date(season));
-            detail.end_time = Some(indexed_season_end(season));
-            rustverse_images::shiyu_info(&detail).await?
-        }
-    };
-    bot.send_photo(chat_id, InputFile::memory(png))
-        .traced()
-        .await?;
-    Ok(())
-}
-
-async fn cmd_endgame_pair(
-    bot: &Bot,
-    chat_id: ChatId,
-    position: SeasonPosition,
-    state: &BotState,
-) -> anyhow::Result<()> {
-    let (command, caption) = position_labels(position);
-    let (deadly_index, shiyu_index) =
-        tokio::try_join!(state.nanoka.get_boss_seasons(), state.nanoka.get_seasons())?;
-    let now = Utc::now();
-    let deadly = select_indexed_season(&deadly_index, EndgameType::DeadlyAssault, 9, position, now);
-    let shiyu = select_indexed_season(&shiyu_index, EndgameType::ShiyuDefence, 1, position, now);
-    let (Some(deadly), Some(shiyu)) = (deadly, shiyu) else {
-        bot.send_message(
-            chat_id,
-            format!("Не удалось найти полную пару сезонов для /{}.", command),
-        )
-        .traced()
-        .await?;
-        return Ok(());
-    };
-
-    let (deadly_detail, shiyu_detail) = tokio::try_join!(
-        state.nanoka.get_boss_detail_resolved(deadly.id, None),
-        state.nanoka.get_detail_resolved(shiyu.id)
-    )?;
-    let nanoka::types::AnySeasonDetail::Shiyu(mut shiyu_detail) = shiyu_detail else {
-        anyhow::bail!("Nanoka returned a non-Shiyu detail for season {}", shiyu.id);
-    };
-
-    let deadly_end = indexed_season_end(&deadly);
-    let deadly_begin = indexed_season_date(&deadly);
-    shiyu_detail.begin_time = Some(indexed_season_date(&shiyu));
-    shiyu_detail.end_time = Some(indexed_season_end(&shiyu));
-    let (deadly_png, shiyu_png) = tokio::try_join!(
-        rustverse_images::deadly_info(&deadly_detail, &deadly_begin, &deadly_end),
-        rustverse_images::shiyu_info(&shiyu_detail),
-    )?;
-
-    let album_caption = format!(
-        "<b>Deadly Assault</b> · {} · <b>{}</b>\n<b>Shiyu Defense</b> · {} · <b>{}</b>",
-        caption,
-        indexed_season_date(&deadly),
-        caption,
-        indexed_season_date(&shiyu)
-    );
-    let media = vec![
-        InputMedia::Photo(
-            InputMediaPhoto::new(InputFile::memory(deadly_png))
-                .caption(album_caption)
-                .parse_mode(ParseMode::Html),
-        ),
-        InputMedia::Photo(InputMediaPhoto::new(InputFile::memory(shiyu_png))),
-    ];
-    bot.send_media_group(chat_id, media).traced().await?;
-    Ok(())
-}
-
-pub fn is_missing_detail_command(msg: Message) -> bool {
-    missing_detail_kind(msg.text()).is_some()
-}
-
-pub fn is_missing_endgame_command(msg: Message) -> bool {
-    missing_endgame_kind(msg.text()).is_some()
-}
-
-fn missing_endgame_kind(text: Option<&str>) -> Option<()> {
-    let text = text?;
-    let mut parts = text.split_whitespace();
-    matches!(
-        parts.next().map(|command| command.split('@').next().unwrap_or(command).to_ascii_lowercase()),
-        Some(command) if command == "/endgame"
-    )
-    .then_some(())
-    .filter(|_| parts.next().is_none())
+    match token.split_once('@') {
+        Some((command, target)) => target.eq_ignore_ascii_case(username).then_some(command),
+        None => Some(token),
+    }
 }
 
 #[tracing::instrument(
@@ -404,12 +194,8 @@ pub async fn missing_endgame_command_handler(
     Ok(())
 }
 
-fn missing_detail_kind(text: Option<&str>) -> Option<&'static str> {
-    let command = text?.split_whitespace().next()?;
-    if text?.split_whitespace().count() != 1 {
-        return None;
-    }
-    let command = command.split('@').next().unwrap_or(command);
+fn missing_detail_kind(text: Option<&str>, username: &str) -> Option<&'static str> {
+    let command = bare_command(text, username)?;
     match command.to_ascii_lowercase().as_str() {
         "/da" => Some("da"),
         "/shiyu" => Some("sd"),
@@ -417,13 +203,14 @@ fn missing_detail_kind(text: Option<&str>) -> Option<&'static str> {
     }
 }
 
-#[tracing::instrument(target = "rustverse::bot", name = "telegram.command", skip_all, err, fields(command = missing_detail_kind(msg.text()).map(|kind| if kind == "sd" { "shiyu" } else { "da" })))]
+#[tracing::instrument(target = "rustverse::bot", name = "telegram.command", skip_all, err, fields(command = missing_detail_kind(msg.text(), me.username()).map(|kind| if kind == "sd" { "shiyu" } else { "da" })))]
 pub async fn missing_detail_command_handler(
     bot: Bot,
     msg: Message,
+    me: Me,
     state: Arc<BotState>,
 ) -> anyhow::Result<()> {
-    let Some(kind) = missing_detail_kind(msg.text()) else {
+    let Some(kind) = missing_detail_kind(msg.text(), me.username()) else {
         return Ok(());
     };
     send_uid_choice(&bot, msg.chat.id, kind, &state).await?;
@@ -486,93 +273,6 @@ pub async fn callback_handler(
     }
     bot.answer_callback_query(query.id).traced().await?;
     send_detail(&bot, chat_id, kind, uid, &state).await
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EndgameCallback {
-    Mode(EndgameType),
-    Season { endgame_type: EndgameType, id: u64 },
-}
-
-fn endgame_callback_kind(endgame_type: EndgameType) -> &'static str {
-    match endgame_type {
-        EndgameType::ShiyuDefence => "sd",
-        EndgameType::DeadlyAssault => "da",
-    }
-}
-
-fn endgame_type_from_callback_kind(kind: &str) -> Option<EndgameType> {
-    match kind {
-        "sd" => Some(EndgameType::ShiyuDefence),
-        "da" => Some(EndgameType::DeadlyAssault),
-        _ => None,
-    }
-}
-
-fn parse_endgame_callback(data: &str) -> Option<EndgameCallback> {
-    let mut parts = data.split(':');
-    if parts.next()? != "endgame" {
-        return None;
-    }
-    let action = parts.next()?;
-    let kind = parts.next()?;
-    let endgame_type = endgame_type_from_callback_kind(kind)?;
-    match (action, parts.next(), parts.next()) {
-        ("mode", None, None) => Some(EndgameCallback::Mode(endgame_type)),
-        ("season", Some(id), None) => {
-            if !(5..=6).contains(&id.len()) || !id.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            let id = id.parse().ok()?;
-            (EndgameType::from_id(id) == Some(endgame_type))
-                .then_some(EndgameCallback::Season { endgame_type, id })
-        }
-        _ => None,
-    }
-}
-
-async fn handle_endgame_callback(
-    bot: &Bot,
-    query: CallbackQuery,
-    callback: EndgameCallback,
-    state: &BotState,
-) -> anyhow::Result<()> {
-    let Some(message) = query.message.as_ref() else {
-        bot.answer_callback_query(query.id).traced().await?;
-        return Ok(());
-    };
-    let chat_id = message.chat().id;
-    match callback {
-        EndgameCallback::Mode(endgame_type) => {
-            bot.answer_callback_query(query.id).traced().await?;
-            let keyboard = endgame_season_keyboard(endgame_type, state).await?;
-            let rendered = state.templates.render(
-                "endgame_choose_season",
-                &serde_json::json!({ "endgame": endgame_type.to_string() }),
-            )?;
-            let parse_mode = rendered
-                .parse_mode()
-                .ok_or_else(|| anyhow::anyhow!("endgame season template must use HTML"))?;
-            bot.edit_message_text(chat_id, message.id(), rendered.text)
-                .parse_mode(parse_mode)
-                .reply_markup(keyboard)
-                .traced()
-                .await?;
-        }
-        EndgameCallback::Season { endgame_type, id } => {
-            let Some(season) = find_endgame_season(endgame_type, id, state).await? else {
-                bot.answer_callback_query(query.id)
-                    .text("Этот сезон больше недоступен")
-                    .show_alert(true)
-                    .traced()
-                    .await?;
-                return Ok(());
-            };
-            bot.answer_callback_query(query.id).traced().await?;
-            send_endgame_info(bot, chat_id, endgame_type, &season, state).await?;
-        }
-    }
-    Ok(())
 }
 
 async fn cmd_start(bot: &Bot, chat_id: ChatId, state: &BotState) -> anyhow::Result<()> {
@@ -708,48 +408,6 @@ async fn cmd_unregister(
     Ok(())
 }
 
-async fn cmd_status(bot: &Bot, chat_id: ChatId, state: &BotState) -> anyhow::Result<()> {
-    let tracked = state.db.get_all_users().await?.len();
-    let (deadly_index, shiyu_index) =
-        tokio::try_join!(state.nanoka.get_boss_seasons(), state.nanoka.get_seasons())?;
-    let now = Utc::now();
-    let active_seasons = [
-        (
-            "Deadly Assault",
-            endgame_picker_seasons(&deadly_index, EndgameType::DeadlyAssault, now)
-                .into_iter()
-                .next(),
-        ),
-        (
-            "Shiyu Defense",
-            endgame_picker_seasons(&shiyu_index, EndgameType::ShiyuDefence, now)
-                .into_iter()
-                .next(),
-        ),
-    ];
-    let seasons = active_seasons
-        .iter()
-        .map(|(name, season)| {
-            serde_json::json!({
-            "name": name,
-            "active": season.is_some(),
-            "start": season.as_ref().map(|season| moscow_time(season.starts_at)).unwrap_or_else(|| "—".to_owned()),
-            "end": season.as_ref().and_then(|season| season.ends_at.map(moscow_time)).unwrap_or_else(|| "—".to_owned()),
-            "tracked": tracked,
-            })
-        })
-        .collect::<Vec<_>>();
-
-    let rendered = state
-        .templates
-        .render("status", &serde_json::json!({ "seasons": seasons }))?;
-    BotTemplateSender::new(bot, &state.templates)
-        .send_rendered_message(chat_id, rendered)
-        .await?;
-
-    Ok(())
-}
-
 // ── /top_da, /top_shiyu ──
 
 async fn cmd_top(
@@ -758,13 +416,8 @@ async fn cmd_top(
     endgame_type: &str,
     state: &BotState,
 ) -> anyhow::Result<()> {
-    let season = state
-        .db
-        .get_latest_season_start(chat_id.0, endgame_type)
-        .await?;
     let (png, caption) =
-        build_top_image_and_caption(state, chat_id.0, endgame_type, "manual", season.as_deref())
-            .await?;
+        build_top_image_and_caption(state, chat_id.0, endgame_type, "manual", None).await?;
     if png.is_empty() {
         BotTemplateSender::new(bot, &state.templates)
             .send_rendered_message(chat_id, caption)
@@ -1656,15 +1309,19 @@ pub async fn build_top_image_and_caption(
 ) -> anyhow::Result<(Vec<u8>, RenderedTemplate)> {
     let event_name = endgame_name(endgame_type);
 
-    let season_start = match season_start {
-        Some(s) => s,
-        None => {
-            let text = state
-                .templates
-                .render("top_empty", &())
-                .unwrap_or_else(RenderedTemplate::error);
-            return Ok((Vec::new(), text));
-        }
+    let (season_start, entries) = match season_start {
+        Some(s) => (
+            s.to_owned(),
+            state
+                .db
+                .get_latest_results(chat_id, endgame_type, s)
+                .await?,
+        ),
+        None => state
+            .db
+            .latest_leaderboard(chat_id, endgame_type)
+            .await?
+            .unwrap_or_default(),
     };
 
     let checkpoint_label = match checkpoint {
@@ -1673,11 +1330,6 @@ pub async fn build_top_image_and_caption(
         "14d" => "14 дней (итог)",
         _ => "текущий топ",
     };
-
-    let entries = state
-        .db
-        .get_latest_results(chat_id, endgame_type, season_start)
-        .await?;
 
     if entries.is_empty() {
         let text = state
@@ -1696,7 +1348,7 @@ pub async fn build_top_image_and_caption(
             &serde_json::json!({
                 "name": event_name,
                 "checkpoint_label": checkpoint_label,
-                "start": display_wall_time(season_start, EUROPE_SERVER),
+                "start": display_wall_time(&season_start, EUROPE_SERVER),
                 "end": display_wall_time(season_end, EUROPE_SERVER),
             }),
         )
@@ -1753,8 +1405,6 @@ pub async fn build_top_image_and_caption(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
-
     #[tokio::test]
     async fn shiyu_cache_traces_missing_unusable_and_valid_snapshots() {
         use tracing::Instrument;
@@ -1903,196 +1553,6 @@ mod tests {
         );
     }
 
-    fn season_meta(sort: u32, begin: &str, end: &str) -> SeasonMeta {
-        SeasonMeta {
-            sort,
-            en: String::new(),
-            ko: String::new(),
-            zh: String::new(),
-            ja: String::new(),
-            begin: Some(begin.to_owned()),
-            end: Some(end.to_owned()),
-            live_begin: None,
-            live_end: None,
-        }
-    }
-
-    #[test]
-    fn selects_previous_current_and_next_indexed_seasons() {
-        let seasons = HashMap::from([
-            (
-                "69031".to_owned(),
-                season_meta(9, "2026-06-01 04:00:00", "2026-06-15 04:00:00"),
-            ),
-            (
-                "69041".to_owned(),
-                season_meta(9, "2026-06-15 04:00:00", "2026-06-29 04:00:00"),
-            ),
-            (
-                "69051".to_owned(),
-                season_meta(9, "2026-06-29 04:00:00", "2026-07-13 04:00:00"),
-            ),
-        ]);
-        let now = Utc.with_ymd_and_hms(2026, 6, 20, 0, 0, 0).unwrap();
-
-        let selected = |position| {
-            select_indexed_season(&seasons, EndgameType::DeadlyAssault, 9, position, now)
-                .unwrap()
-                .id
-        };
-        assert_eq!(selected(SeasonPosition::Previous), 69031);
-        assert_eq!(selected(SeasonPosition::Current), 69041);
-        assert_eq!(selected(SeasonPosition::Next), 69051);
-    }
-
-    #[test]
-    fn next_season_is_absent_when_current_is_last_published() {
-        let seasons = HashMap::from([
-            (
-                "69031".to_owned(),
-                season_meta(9, "2026-06-01 04:00:00", "2026-06-15 04:00:00"),
-            ),
-            (
-                "69041".to_owned(),
-                season_meta(9, "2026-06-15 04:00:00", "2026-06-29 04:00:00"),
-            ),
-        ]);
-        let now = Utc.with_ymd_and_hms(2026, 6, 20, 0, 0, 0).unwrap();
-
-        assert!(
-            select_indexed_season(
-                &seasons,
-                EndgameType::DeadlyAssault,
-                9,
-                SeasonPosition::Next,
-                now,
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn next_season_uses_the_immediate_test_server_preview() {
-        let seasons = HashMap::from([
-            (
-                "69040".to_owned(),
-                season_meta(9, "2026-07-03 04:00:00", "2026-07-17 04:00:00"),
-            ),
-            (
-                "69041".to_owned(),
-                season_meta(9, "2026-07-17 04:00:00", "2026-07-29 04:00:00"),
-            ),
-            (
-                "690421".to_owned(),
-                season_meta(9, "2026-06-10 04:00:00", "2026-08-19 03:59:59"),
-            ),
-            (
-                "690431".to_owned(),
-                season_meta(9, "2026-06-10 04:00:00", "2026-08-19 03:59:59"),
-            ),
-        ]);
-        let now = Utc.with_ymd_and_hms(2026, 7, 25, 0, 0, 0).unwrap();
-
-        assert_eq!(
-            select_indexed_season(
-                &seasons,
-                EndgameType::DeadlyAssault,
-                9,
-                SeasonPosition::Next,
-                now,
-            )
-            .unwrap()
-            .id,
-            690421
-        );
-    }
-
-    #[test]
-    fn next_season_does_not_skip_a_missing_test_preview() {
-        let seasons = HashMap::from([
-            (
-                "69041".to_owned(),
-                season_meta(9, "2026-07-17 04:00:00", "2026-07-29 04:00:00"),
-            ),
-            (
-                "690431".to_owned(),
-                season_meta(9, "2026-06-10 04:00:00", "2026-08-19 03:59:59"),
-            ),
-        ]);
-        let now = Utc.with_ymd_and_hms(2026, 7, 25, 0, 0, 0).unwrap();
-
-        assert!(
-            select_indexed_season(
-                &seasons,
-                EndgameType::DeadlyAssault,
-                9,
-                SeasonPosition::Next,
-                now,
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn six_digit_season_becomes_current_after_production_season_ends() {
-        let seasons = HashMap::from([
-            (
-                "69041".to_owned(),
-                season_meta(9, "2026-07-17 04:00:00", "2026-07-29 03:59:59"),
-            ),
-            (
-                "690421".to_owned(),
-                SeasonMeta {
-                    live_begin: Some("2026-07-29 04:00:00".into()),
-                    live_end: Some("2026-08-14 03:59:59".into()),
-                    ..season_meta(9, "2026-06-10 04:00:00", "2026-08-19 03:59:59")
-                },
-            ),
-            (
-                "690431".to_owned(),
-                season_meta(9, "2026-08-14 04:00:00", "2026-08-28 03:59:59"),
-            ),
-        ]);
-        let now = Utc.with_ymd_and_hms(2026, 7, 29, 6, 0, 0).unwrap();
-
-        let selected = |position| {
-            select_indexed_season(&seasons, EndgameType::DeadlyAssault, 9, position, now)
-                .unwrap()
-                .id
-        };
-        assert_eq!(selected(SeasonPosition::Previous), 69041);
-        assert_eq!(selected(SeasonPosition::Current), 690421);
-        assert_eq!(selected(SeasonPosition::Next), 690431);
-    }
-
-    #[test]
-    fn broad_six_digit_preview_does_not_replace_active_production_season() {
-        let seasons = HashMap::from([
-            (
-                "69041".to_owned(),
-                season_meta(9, "2026-07-17 04:00:00", "2026-07-29 03:59:59"),
-            ),
-            (
-                "690421".to_owned(),
-                season_meta(9, "2026-06-10 04:00:00", "2026-08-19 03:59:59"),
-            ),
-        ]);
-        let now = Utc.with_ymd_and_hms(2026, 7, 25, 0, 0, 0).unwrap();
-
-        assert_eq!(
-            select_indexed_season(
-                &seasons,
-                EndgameType::DeadlyAssault,
-                9,
-                SeasonPosition::Current,
-                now,
-            )
-            .unwrap()
-            .id,
-            69041
-        );
-    }
-
     #[test]
     fn callback_data_is_strict_and_does_not_carry_a_chat_id() {
         assert_eq!(
@@ -2110,109 +1570,39 @@ mod tests {
     }
 
     #[test]
-    fn endgame_callbacks_are_strict_and_type_checked() {
-        assert_eq!(
-            parse_endgame_callback("endgame:mode:da"),
-            Some(EndgameCallback::Mode(EndgameType::DeadlyAssault))
-        );
-        assert_eq!(
-            parse_endgame_callback("endgame:season:sd:62053"),
-            Some(EndgameCallback::Season {
-                endgame_type: EndgameType::ShiyuDefence,
-                id: 62053,
-            })
-        );
-        assert!(parse_endgame_callback("endgame:season:da:62053").is_none());
-        assert!(parse_endgame_callback("endgame:season:da:69041:extra").is_none());
-        assert!(parse_endgame_callback("endgame:mode:../../cookie").is_none());
-    }
-
-    #[test]
-    fn endgame_picker_follows_live_dates_across_six_digit_rotations() {
-        let live = |begin: &str, end: &str| SeasonMeta {
-            live_begin: Some(begin.to_owned()),
-            live_end: Some(end.to_owned()),
-            ..season_meta(9, "2026-10-21 04:00:00", "2026-12-18 03:59:59")
-        };
-        let seasons = HashMap::from([
-            (
-                "69041".into(),
-                live("2026-07-17 04:00:00", "2026-07-29 03:59:59"),
-            ),
-            (
-                "690481".into(),
-                live("2026-10-23 04:00:00", "2026-11-06 03:59:59"),
-            ),
-            (
-                "690491".into(),
-                live("2026-11-06 04:00:00", "2026-11-20 03:59:59"),
-            ),
-            (
-                "690501".into(),
-                live("2026-11-20 04:00:00", "2026-12-02 03:59:59"),
-            ),
-            (
-                "690511".into(),
-                season_meta(9, "2026-10-21 04:00:00", "2026-12-18 03:59:59"),
-            ),
-        ]);
-        let choices = |now| {
-            endgame_picker_seasons(&seasons, EndgameType::DeadlyAssault, now)
-                .iter()
-                .enumerate()
-                .map(|(i, season)| (season.id, endgame_status(i == 0, season)))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            choices(Utc.with_ymd_and_hms(2026, 11, 19, 12, 0, 0).unwrap()),
-            [(690491, "live"), (690501, "upcoming"), (690511, "test")]
-        );
-        assert_eq!(
-            choices(Utc.with_ymd_and_hms(2026, 11, 20, 3, 0, 0).unwrap()),
-            [(690501, "live"), (690511, "test")]
-        );
-        assert!(choices(Utc.with_ymd_and_hms(2026, 12, 2, 3, 0, 0).unwrap()).is_empty());
-    }
-
-    #[test]
-    fn live_schedule_distinguishes_upcoming_from_test_preview() {
-        let live_preview = IndexedSeason {
-            id: 690421,
-            sequence_id: 69042,
-            is_preview: false,
-            starts_at: Utc.with_ymd_and_hms(2026, 7, 29, 3, 0, 0).unwrap(),
-            ends_at: None,
-        };
-        assert_eq!(endgame_status(true, &live_preview), "live");
-        assert_eq!(endgame_status(false, &live_preview), "upcoming");
-
-        let test_preview = IndexedSeason {
-            is_preview: true,
-            ..live_preview
-        };
-        assert_eq!(endgame_status(false, &test_preview), "test");
-    }
-
-    #[test]
     fn missing_endgame_command_does_not_consume_arguments() {
-        assert_eq!(missing_endgame_kind(Some("/ENDGAME@my_bot")), Some(()));
-        assert_eq!(missing_endgame_kind(Some("/endgame 69041")), None);
+        assert_eq!(
+            bare_command(Some("/ENDGAME@My_Bot"), "my_bot"),
+            Some("/ENDGAME")
+        );
+        assert_eq!(bare_command(Some("/endgame 69041"), "my_bot"), None);
+        for cmd in [
+            "/endgame@other",
+            "/da@other",
+            "/shiyu@other",
+            "/da@my_bot@other",
+        ] {
+            assert_eq!(bare_command(Some(cmd), "my_bot"), None);
+        }
     }
 
     #[test]
     fn missing_uid_commands_are_recognized_without_stealing_commands_with_arguments() {
-        assert_eq!(missing_detail_kind(Some("/da")), Some("da"));
-        assert_eq!(missing_detail_kind(Some("/SHIYU@my_bot")), Some("sd"));
-        assert_eq!(missing_detail_kind(Some("/da 150000001")), None);
-        assert_eq!(missing_detail_kind(Some("/status")), None);
-        assert_eq!(missing_detail_kind(None), None);
+        assert_eq!(missing_detail_kind(Some("/da"), "my_bot"), Some("da"));
+        assert_eq!(
+            missing_detail_kind(Some("/SHIYU@my_bot"), "my_bot"),
+            Some("sd")
+        );
+        assert_eq!(missing_detail_kind(Some("/da 150000001"), "my_bot"), None);
+        assert_eq!(missing_detail_kind(Some("/status"), "my_bot"), None);
+        assert_eq!(missing_detail_kind(None, "my_bot"), None);
     }
 
     #[test]
     fn choice_keyboard_contains_only_supplied_chat_members() {
         let users = vec![crate::db::UserRow {
             chat_id: 10,
-            telegram_user_id: 20,
+            id: 20,
             uid: "150000001".to_owned(),
             nickname: Some("Alice".to_owned()),
         }];

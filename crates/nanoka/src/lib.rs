@@ -41,10 +41,20 @@ use regex::Regex;
 use reqwest::Client as HttpClient;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tracing::debug;
 use types::*;
 
 static IMAGE_FILENAME_RE: OnceLock<Regex> = OnceLock::new();
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn http_client() -> reqwest::ClientBuilder {
+    HttpClient::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+}
 
 #[derive(serde::Deserialize)]
 struct DataManifest {
@@ -96,7 +106,7 @@ impl NanokaClient {
     /// customize the language.
     pub fn new() -> Self {
         Self {
-            http: HttpClient::new(),
+            http: http_client().build().expect("building Nanoka HTTP client"),
             base_url: "https://static.nanoka.cc".into(),
             image_base_url: "https://static.nanoka.cc/assets/zzz".into(),
             pinned_version: None,
@@ -437,6 +447,38 @@ pub enum Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_manifest_releases_the_cache_lock_at_both_deadlines() {
+        use reqwest::dns::{Name, Resolve, Resolving};
+        struct StalledDns;
+        impl Resolve for StalledDns {
+            fn resolve(&self, _: Name) -> Resolving {
+                Box::pin(std::future::pending())
+            }
+        }
+        for (builder, expected) in [
+            (http_client(), CONNECT_TIMEOUT),
+            (
+                http_client().connect_timeout(REQUEST_TIMEOUT * 2),
+                REQUEST_TIMEOUT,
+            ),
+        ] {
+            let mut client = NanokaClient::new().with_base_url("https://example.invalid");
+            client.http = builder
+                .no_proxy()
+                .dns_resolver(Arc::new(StalledDns))
+                .build()
+                .unwrap();
+            let start = tokio::time::Instant::now();
+            let result = tokio::time::timeout(REQUEST_TIMEOUT * 3, client.manifest())
+                .await
+                .unwrap();
+            assert!(matches!(result, Err(Error::Http(e)) if e.is_timeout()));
+            assert!((expected..expected + Duration::from_millis(10)).contains(&start.elapsed()));
+            assert!(client.manifest.try_lock().unwrap().is_none());
+        }
+    }
 
     #[test]
     fn parses_live_version_from_manifest() {
