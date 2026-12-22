@@ -4,7 +4,7 @@ use rustverse_images::{Template, render};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: rustverse_images <template.typ> <input.json> <output.png> [season.json]";
+    let usage = "usage: rustverse-images <template.typ> <input.json> <output.png> [season.json]";
     let command = args.next().context(usage)?;
     let input = args.next().context(usage)?;
     let output = args.next().context(usage)?;

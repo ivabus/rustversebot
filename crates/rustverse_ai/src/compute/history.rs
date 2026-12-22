@@ -59,13 +59,17 @@ impl JsonView {
     fn item(&mut self, index: i64) -> ReadResult {
         let items = self.value().as_array().ok_or("Expected a JSON array")?;
         let idx = if index < 0 {
-            items.len() as i64 + index
+            isize::try_from(index)
+                .ok()
+                .and_then(|offset| items.len().checked_add_signed(offset))
         } else {
-            index
+            usize::try_from(index).ok()
         };
-        let value = items
-            .get(idx as usize)
-            .ok_or_else(|| format!("Index {index} outside JSON array of length {}", items.len()))?;
+        let (Some(idx), Some(value)) = (idx, idx.and_then(|i| items.get(i))) else {
+            return Err(
+                format!("Index {index} outside JSON array of length {}", items.len()).into(),
+            );
+        };
         self.child(&idx.to_string(), value)
     }
 

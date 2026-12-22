@@ -89,11 +89,38 @@ fn shiyu_monster_urls(input: &Value) -> BTreeSet<String> {
         .collect()
 }
 
+fn apply_staged_portraits(value: &mut Value, renames: &BTreeMap<String, String>) {
+    if renames.is_empty() {
+        return;
+    }
+    match value {
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|v| apply_staged_portraits(v, renames)),
+        Value::Object(items) => {
+            for (key, value) in items {
+                if key == "role_square_url"
+                    && let Value::String(current) = value
+                    && let Some(staged) = renames.get(current.as_str())
+                {
+                    *current = staged.clone();
+                } else {
+                    apply_staged_portraits(value, renames);
+                }
+            }
+        }
+        _ => (),
+    }
+}
+
 fn image_filename(url: &str) -> String {
     use sha2::{Digest, Sha256};
     let path = url.split(['?', '#']).next().unwrap_or_default();
-    let ext = if path.ends_with(".webp") {
+    let lower = path.to_ascii_lowercase();
+    let ext = if lower.ends_with(".webp") {
         "webp"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "jpg"
     } else {
         "png"
     };
@@ -107,6 +134,16 @@ fn image_filename(url: &str) -> String {
     name
 }
 
+fn staged_filename(name: &str, mime: &str) -> String {
+    let ext = match mime {
+        "image/webp" => "webp",
+        "image/jpeg" => "jpg",
+        _ => "png",
+    };
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    format!("{stem}.{ext}")
+}
+
 fn image_cache() -> PathBuf {
     std::env::var_os("IMAGE_CACHE_DIR")
         .unwrap_or_else(|| "images".into())
@@ -117,6 +154,59 @@ fn image_cache() -> PathBuf {
 enum Portrait {
     Agent,
     Monster,
+}
+
+fn portrait_client(kind: Portrait) -> &'static reqwest::Client {
+    static AGENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .expect("building agent image HTTP client")
+    });
+    static MONSTER: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(8))
+            .build()
+            .expect("building monster image HTTP client")
+    });
+    match kind {
+        Portrait::Agent => &AGENT,
+        Portrait::Monster => &MONSTER,
+    }
+}
+
+fn render_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
+        let count = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
+        tokio::sync::Semaphore::new(count)
+    });
+    &SLOTS
+}
+
+fn detect_image_mime(bytes: &[u8], kind: Portrait) -> anyhow::Result<&'static str> {
+    let webp = bytes.starts_with(b"RIFF")
+        && bytes.get(8..12) == Some(b"WEBP")
+        && bytes
+            .get(4..8)
+            .and_then(|len| <[u8; 4]>::try_from(len).ok())
+            .is_some_and(|len| u32::from_le_bytes(len) as usize == bytes.len() - 8);
+    if webp {
+        return Ok("image/webp");
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok("image/png");
+    }
+    if matches!(kind, Portrait::Agent) && bytes.starts_with(b"\xff\xd8\xff") {
+        return Ok("image/jpeg");
+    }
+    match kind {
+        Portrait::Agent => anyhow::bail!("invalid agent portrait"),
+        Portrait::Monster => anyhow::bail!("invalid monster portrait"),
+    }
 }
 
 async fn stage_image(
@@ -141,19 +231,15 @@ async fn stage_image(
         response.error_for_status()?.bytes().await?
     };
     ensure!(!bytes.is_empty(), "empty image response");
-    let monster_mime = if matches!(kind, Portrait::Monster) {
-        // Avoid handing a CDN error page or a truncated WebP to Typst.
-        let webp = bytes.starts_with(b"RIFF")
-            && bytes.get(8..12) == Some(b"WEBP")
-            && u32::from_le_bytes(bytes[4..8].try_into()?) as usize == bytes.len() - 8;
-        if webp {
-            Some("image/webp")
-        } else {
-            validate_png(&bytes).context("invalid monster portrait")?;
-            Some("image/png")
+    // Avoid caching or handing a CDN error page or truncated image to Typst.
+    let mime = match detect_image_mime(&bytes, kind) {
+        Ok(mime) => mime,
+        Err(err) => {
+            if !publish {
+                let _ = fs::remove_file(&path).await;
+            }
+            return Err(err);
         }
-    } else {
-        None
     };
     if publish {
         // Publish only complete downloads, including when multiple renders share the cache.
@@ -163,15 +249,16 @@ async fn stage_image(
     }
     // Typst sizes the SVG mask after laying out the text. Embed the raster
     // in the SVG as a data URI, leaving the shared image cache unchanged.
-    if let Some(mime) = monster_mime {
+    if matches!(kind, Portrait::Monster) {
         let name = format!("{name}.uri");
         let mut uri = format!("data:{mime};base64,");
         STANDARD.encode_string(&bytes, &mut uri);
         fs::write(directory.join(&name), uri).await?;
         return Ok(Some(name));
     }
-    fs::write(directory.join(&name), &bytes).await?;
-    Ok(Some(name))
+    let staged_name = staged_filename(&name, mime);
+    fs::write(directory.join(&staged_name), &bytes).await?;
+    Ok(Some(staged_name))
 }
 
 #[tracing::instrument(target = "rustverse::bot", name = "render.assets", skip_all, err)]
@@ -186,25 +273,22 @@ async fn stage_images(
         return Ok(staged);
     }
     fs::create_dir_all(cache).await?;
-    let timeout = match kind {
-        Portrait::Agent => 60,
-        Portrait::Monster => 8,
-    };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout))
-        .build()?;
+    let client = portrait_client(kind);
     let mut jobs = tokio::task::JoinSet::new();
     let mut urls = urls.into_iter();
     loop {
         for url in urls.by_ref().take(8 - jobs.len()) {
             let (client, cache, directory) =
                 (client.clone(), cache.to_owned(), directory.to_owned());
-            jobs.spawn(async move {
-                stage_image(&client, &cache, &directory, &url, kind)
-                    .await
-                    .with_context(|| format!("staging {url}"))
-                    .map(|file| file.map(|name| (url, name)))
-            });
+            jobs.spawn(
+                async move {
+                    stage_image(&client, &cache, &directory, &url, kind)
+                        .await
+                        .with_context(|| format!("staging {url}"))
+                        .map(|file| file.map(|name| (url, name)))
+                }
+                .in_current_span(),
+            );
         }
         let Some(result) = jobs.join_next().await else {
             break;
@@ -355,6 +439,7 @@ pub async fn render(
     season: Option<&Value>,
 ) -> anyhow::Result<Vec<u8>> {
     let directory = stage_template(template, input, season, &image_cache()).await?;
+    let _permit = render_slots().acquire().await?;
     let typst = std::env::var_os("TYPST_BIN").unwrap_or_else(|| "typst".into());
     let resvg = std::env::var_os("RESVG_BIN").unwrap_or_else(|| "resvg".into());
     let sizing = match template {
@@ -386,7 +471,15 @@ async fn stage_template(
         Template::Da | Template::Shiyu => {
             let mut urls = BTreeSet::new();
             prepare_portraits(input.to_mut(), &mut urls);
-            stage_images(urls, &images, cache, Portrait::Agent).await?;
+            let staged = stage_images(urls, &images, cache, Portrait::Agent).await?;
+            let renames: BTreeMap<String, String> = staged
+                .into_iter()
+                .filter_map(|(url, staged_name)| {
+                    let expected = image_filename(&url);
+                    (expected != staged_name).then_some((expected, staged_name))
+                })
+                .collect();
+            apply_staged_portraits(input.to_mut(), &renames);
         }
         Template::ShiyuInfo => {
             let portraits = stage_images(
@@ -541,6 +634,7 @@ pub fn season_dates(season: &IndexedSeason) -> (String, String) {
 )]
 async fn season_album(template: Template, input: &Value) -> anyhow::Result<Vec<Vec<u8>>> {
     let directory = stage_template(template, input, None, &image_cache()).await?;
+    let _permit = render_slots().acquire().await?;
     tokio::time::timeout(Duration::from_secs(120), album_pipeline(directory.path()))
         .await
         .context("season album rendering exceeded 120 seconds")?
@@ -880,5 +974,152 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("compiler-diagnostic") && error.contains("rasterizer-diagnostic"));
+    }
+
+    #[tokio::test]
+    async fn invalid_agent_portrait_is_rejected_before_reaching_typst() {
+        let cache = tempfile::tempdir().unwrap();
+        let url = "https://example.org/broken-avatar.png";
+        fs::write(cache.path().join(image_filename(url)), b"<html>502</html>")
+            .await
+            .unwrap();
+        let input = json!({
+            "nick_name": "Alice",
+            "total_score": 12345,
+            "rank_percent": 100,
+            "has_hard": false,
+            "list": [{
+                "boss": [{"name": "Boss"}],
+                "score": 12345,
+                "avatar_list": [{"role_square_url": url, "rank": 0, "rarity": "S"}],
+                "buffer": [{"title": "Buff", "description": "Twice the sacrifice."}]
+            }]
+        });
+        let err = stage_template(Template::Da, &input, None, cache.path())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("invalid agent portrait"));
+        assert!(!cache.path().join(image_filename(url)).exists());
+    }
+
+    #[tokio::test]
+    async fn jpeg_agent_portrait_stages_with_jpg_extension_and_renders() {
+        const JPEG_1X1: &[u8] = &[
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x01,
+            0x00, 0x48, 0x00, 0x48, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06,
+            0x07, 0x06, 0x05, 0x08, 0x07, 0x07, 0x07, 0x09, 0x09, 0x08, 0x0a, 0x0c, 0x14, 0x0d,
+            0x0c, 0x0b, 0x0b, 0x0c, 0x19, 0x12, 0x13, 0x0f, 0x14, 0x1d, 0x1a, 0x1f, 0x1e, 0x1d,
+            0x1a, 0x1c, 0x1c, 0x20, 0x24, 0x2e, 0x27, 0x20, 0x22, 0x2c, 0x23, 0x1c, 0x1c, 0x28,
+            0x37, 0x29, 0x2c, 0x30, 0x31, 0x34, 0x34, 0x34, 0x1f, 0x27, 0x39, 0x3d, 0x38, 0x32,
+            0x3c, 0x2e, 0x33, 0x34, 0x32, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01,
+            0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0xff, 0xc4,
+            0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00,
+            0x3f, 0x00, 0x37, 0xff, 0xd9,
+        ];
+        let cache = tempfile::tempdir().unwrap();
+        let jpg_url = "https://example.org/avatar.jpeg?v=1";
+        let png_url = "https://example.org/avatar.png";
+        assert!(image_filename(jpg_url).ends_with(".jpg"));
+        fs::write(cache.path().join(image_filename(jpg_url)), JPEG_1X1)
+            .await
+            .unwrap();
+        fs::write(cache.path().join(image_filename(png_url)), JPEG_1X1)
+            .await
+            .unwrap();
+        let input = json!({
+            "nick_name": "Alice",
+            "total_score": 12345,
+            "rank_percent": 100,
+            "has_hard": false,
+            "list": [{
+                "boss": [{"name": "Boss"}],
+                "score": 12345,
+                "avatar_list": [
+                    {"role_square_url": jpg_url, "rank": 0, "rarity": "S"},
+                    {"role_square_url": png_url, "rank": 1, "rarity": "S"}
+                ],
+                "buffer": [{"title": "Buff", "description": "Description"}]
+            }]
+        });
+        let dir = stage_template(Template::Da, &input, None, cache.path())
+            .await
+            .unwrap();
+        let typst = std::env::var_os("TYPST_BIN").unwrap_or_else(|| "typst".into());
+        let out = typst_command(dir.path(), &typst)
+            .args(["template.typ", "-"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "typst failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn element_capitalization_does_not_corrupt_ordinary_words() {
+        let typst = std::env::var_os("TYPST_BIN").unwrap_or_else(|| "typst".into());
+        let season = json!({
+            "name": "Critical Node",
+            "id": 62053,
+            "begin_time": "2026-07-24",
+            "end_time": "2026-08-07",
+            "zone": {
+                "1": {
+                    "name": "Alice",
+                    "layer_room": {
+                        "1": {
+                            "monster_list": {
+                                "1": {
+                                    "name": "Bonfire Rewind",
+                                    "element": {"ice": 1, "fire": -1, "wind": 1},
+                                    "stats": {"hp": 1000, "attack": 100, "defence": 100}
+                                }
+                            }
+                        }
+                    },
+                    "layer_buff": {"1": {"desc": "Trigger twice per device sacrifice."}},
+                    "selectable_buff": {}
+                }
+            }
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let dir = stage_template(Template::ShiyuInfo, &season, None, cache.path())
+            .await
+            .unwrap();
+        let out = typst_command(dir.path(), &typst)
+            .args(["template.typ", "-"])
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        let svg = String::from_utf8_lossy(&out.stdout);
+        // Check rendered SVG via typst query/compile: Typst outlines glyphs in SVG, so also verify top_sd renders Alice cleanly.
+        assert!(!svg.is_empty());
+        let png_alice = top_shiyu(&TopShiyu {
+            top: vec![TopShiyuItem {
+                nickname: "Alice".into(),
+                rating: "S+".into(),
+                score: 50000,
+            }],
+        })
+        .await
+        .unwrap();
+        let png_al_ice = top_shiyu(&TopShiyu {
+            top: vec![TopShiyuItem {
+                nickname: "AlIce".into(),
+                rating: "S+".into(),
+                score: 50000,
+            }],
+        })
+        .await
+        .unwrap();
+        assert_ne!(
+            png_alice, png_al_ice,
+            "Alice must not render identically to AlIce"
+        );
     }
 }

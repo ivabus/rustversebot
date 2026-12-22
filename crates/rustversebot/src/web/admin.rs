@@ -12,17 +12,18 @@ use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
 pub(super) async fn index() -> Response {
-    let html = Html(
+    static PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         include_str!("../../web/admin.html")
             .replace("/*__STYLE__*/", include_str!("../../web/admin.css"))
-            .replace("/*__SCRIPT__*/", include_str!("../../web/admin.js")),
-    );
+            .replace("/*__SCRIPT__*/", include_str!("../../web/admin.js"))
+    });
     (
         [
             (header::X_FRAME_OPTIONS, "DENY"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        html,
+        Html(PAGE.clone()),
     )
         .into_response()
 }
@@ -36,6 +37,15 @@ pub(super) fn routes(token: Option<Arc<str>>) -> Router<Arc<BotState>> {
         .route_layer(middleware::from_fn_with_state(token, authorize))
 }
 
+fn token_matches(expected: &[u8], supplied: &[u8]) -> bool {
+    let mut matched = expected.len().ct_eq(&supplied.len());
+    for (i, &byte) in expected.iter().enumerate() {
+        let candidate = supplied.get(i).copied().unwrap_or(0);
+        matched &= byte.ct_eq(&candidate);
+    }
+    bool::from(matched)
+}
+
 async fn authorize(State(token): State<Option<Arc<str>>>, req: Request, next: Next) -> Response {
     let supplied = req
         .headers()
@@ -43,7 +53,7 @@ async fn authorize(State(token): State<Option<Arc<str>>>, req: Request, next: Ne
         .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
     let mut response = match token {
         None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Some(token) if supplied.is_some_and(|v| bool::from(token.as_bytes().ct_eq(v))) => {
+        Some(token) if supplied.is_some_and(|v| token_matches(token.as_bytes(), v)) => {
             next.run(req).await
         }
         Some(_) => StatusCode::UNAUTHORIZED.into_response(),

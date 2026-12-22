@@ -81,7 +81,16 @@ impl Db {
             .build()
             .await
             .with_context(|| format!("opening local libSQL database {path}"))?;
-        Self::from_database(database).await
+        let db = Self::from_database(database).await?;
+        if path != ":memory:" {
+            db.connection
+                .lock()
+                .await
+                .execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+                .await
+                .context("configuring WAL mode")?;
+        }
+        Ok(db)
     }
 
     #[cfg(test)]
@@ -91,6 +100,10 @@ impl Db {
 
     async fn from_database(database: Database) -> anyhow::Result<Self> {
         let connection = database.connect().context("opening libSQL connection")?;
+        connection
+            .execute_batch("PRAGMA busy_timeout = 5000;")
+            .await
+            .context("setting libSQL busy timeout")?;
         let db = Self {
             connection: tokio::sync::Mutex::new(connection),
         };
@@ -530,14 +543,15 @@ impl Db {
     }
     #[tracing::instrument(target = "rustverse::bot", name = "db.set_cookie", skip_all, err)]
     pub async fn set_cookie(&self, cookie: &str) -> anyhow::Result<()> {
-        self.connection
-            .lock()
-            .await
-            .execute(
-                "INSERT INTO cookies(cookie_string) VALUES (?1)",
-                params![cookie],
-            )
-            .await?;
+        let conn = self.connection.lock().await;
+        let tx = conn.transaction().await?;
+        tx.execute("DELETE FROM cookies", ()).await?;
+        tx.execute(
+            "INSERT INTO cookies(cookie_string) VALUES (?1)",
+            params![cookie],
+        )
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
     #[tracing::instrument(target = "rustverse::bot", name = "db.add_user", skip_all, err)]
@@ -633,11 +647,21 @@ impl Db {
         chat_id: i64,
         nickname: &str,
     ) -> anyhow::Result<Option<String>> {
-        self.optional_string(
-            "SELECT uid FROM users WHERE chat_id=?1 AND nickname=?2 COLLATE NOCASE LIMIT 1",
-            params![chat_id, nickname],
-        )
-        .await
+        let target = nickname.to_lowercase();
+        let conn = self.connection.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT uid, nickname FROM users WHERE chat_id=?1 AND nickname IS NOT NULL ORDER BY id",
+                params![chat_id],
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            let candidate: String = row.get(1)?;
+            if candidate.to_lowercase() == target {
+                return Ok(Some(row.get(0)?));
+            }
+        }
+        Ok(None)
     }
     #[tracing::instrument(target = "rustverse::bot", name = "db.get_user", skip_all, err)]
     pub async fn get_user(&self, chat_id: i64, uid: &str) -> anyhow::Result<Option<UserRow>> {
@@ -2276,5 +2300,57 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn cyrillic_nickname_lookup_is_case_insensitive_and_cookie_rotation_purges_old_secrets() {
+        let db = Db::new_test().await.unwrap();
+        db.add_user(-10, 1, "150000001", Some("Велина"))
+            .await
+            .unwrap();
+        db.add_user(-20, 2, "150000002", Some("Велина"))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.find_uid_by_nickname(-10, "велина")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("150000001")
+        );
+        assert_eq!(
+            db.find_uid_by_nickname(-10, "ВЕЛИНА")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("150000001")
+        );
+        assert!(
+            db.find_uid_by_nickname(-30, "велина")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        db.set_cookie("old-cookie").await.unwrap();
+        db.set_cookie("new-cookie").await.unwrap();
+        assert_eq!(
+            db.get_cookie().await.unwrap().as_deref(),
+            Some("new-cookie")
+        );
+        let count: i64 = db
+            .connection
+            .lock()
+            .await
+            .query("SELECT COUNT(*) FROM cookies", ())
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

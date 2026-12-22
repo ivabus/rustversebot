@@ -29,7 +29,7 @@ impl Listing {
                 "source": self.source, "codes": self.codes,
             }),
         )?;
-        if rendered.text.chars().count() <= MESSAGE_LIMIT {
+        if rendered.text.encode_utf16().count() <= MESSAGE_LIMIT {
             return Ok(vec![rendered]);
         }
         // The template separates the heading and each complete code block with a blank line.
@@ -40,7 +40,9 @@ impl Listing {
         let mut pages = Vec::new();
         let mut page = heading.to_owned();
         for entry in entries.split("\n\n") {
-            if page.chars().count() + 2 + entry.chars().count() > MESSAGE_LIMIT && page != heading {
+            if page.encode_utf16().count() + 2 + entry.encode_utf16().count() > MESSAGE_LIMIT
+                && page != heading
+            {
                 pages.push(RenderedTemplate {
                     text: std::mem::replace(&mut page, heading.to_owned()),
                     format: rendered.format,

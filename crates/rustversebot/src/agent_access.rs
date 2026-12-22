@@ -146,7 +146,7 @@ pub async fn manage(
         }
     };
     sender_ui
-        .send_to_thread(msg.chat.id, msg.thread_id, template, &data)
+        .send_to_thread(msg.chat.id, crate::agent::topic(msg), template, &data)
         .await?;
     Ok(())
 }

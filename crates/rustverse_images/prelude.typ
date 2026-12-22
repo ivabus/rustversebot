@@ -6,9 +6,14 @@
   }
 }
 
+#let title_case(word) = {
+  let chars = word.clusters()
+  if chars.len() == 0 { word } else { upper(chars.first()) + chars.slice(1).join() }
+}
+
 #let affinities(elements, stacked: true) = {
-  let weak = elements.filter(x => x == 1).keys()
-  let resist = elements.filter(x => x == -1).keys()
+  let weak = elements.filter(x => x == 1).keys().map(title_case)
+  let resist = elements.filter(x => x == -1).keys().map(title_case)
   let weakness = if weak.len() > 0 { [Weakness: #weak.join(", ")] }
   let resistance = if resist.len() > 0 { [Resistance: #resist.join(", ")] }
   if stacked {
@@ -87,12 +92,6 @@
     }
   }
   show " , ": ", "
-  show "electric": "Electric"
-  show "wind": "Wind"
-  show "fire": "Fire"
-  show "ice": "Ice"
-  show "ether": "Ether"
-  show "physical": "Physical"
 
   show regex("<IconMap.*?>"): ""
   show regex("<Term.*?>"): ""

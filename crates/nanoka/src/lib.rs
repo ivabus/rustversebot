@@ -313,13 +313,7 @@ impl NanokaClient {
         let re = IMAGE_FILENAME_RE
             .get_or_init(|| Regex::new(r"([^/]+)\.\w+$").expect("image filename regex compile"));
 
-        if let Some(caps) = re.captures(path) {
-            Some(format!("{}/{}.webp", self.image_base_url, &caps[1]))
-        } else {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
-            Some(format!("{}/{}.webp", self.image_base_url, stem))
-        }
+        Some(Self::resolve_image_path(&self.image_base_url, re, path))
     }
 
     /// Resolve monster images before serializing the season.
@@ -359,6 +353,7 @@ impl NanokaClient {
     }
 
     fn resolve_image_path(image_base: &str, re: &Regex, path: &str) -> String {
+        let image_base = image_base.trim_end_matches('/');
         if let Some(caps) = re.captures(path) {
             format!("{}/{}.webp", image_base, &caps[1])
         } else {
@@ -408,14 +403,20 @@ impl NanokaClient {
 
     async fn data_index_url(&self, kind: &str) -> Result<String, Error> {
         let v = self.version().await?;
-        Ok(format!("{}/zzz/{}/{kind}.json", self.base_url, v))
+        Ok(format!(
+            "{}/zzz/{}/{kind}.json",
+            self.base_url.trim_end_matches('/'),
+            v
+        ))
     }
 
     async fn data_detail_url(&self, kind: &str, id: u64) -> Result<String, Error> {
         let v = self.version().await?;
         Ok(format!(
             "{}/zzz/{}/{}/{kind}/{id}.json",
-            self.base_url, v, self.lang
+            self.base_url.trim_end_matches('/'),
+            v,
+            self.lang
         ))
     }
 }

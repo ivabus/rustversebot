@@ -286,11 +286,16 @@ async fn main() -> anyhow::Result<()> {
             shutdown_tx.subscribe()
         ])
         .build();
+    let dispatcher_shutdown = dispatcher.shutdown_token();
     let dispatcher = dispatcher.dispatch();
     tokio::pin!(dispatcher);
 
+    let mut dispatcher_stopped = false;
     tokio::select! {
-        _ = &mut dispatcher => log::warn!("Telegram dispatcher stopped"),
+        _ = &mut dispatcher => {
+            dispatcher_stopped = true;
+            log::warn!("Telegram dispatcher stopped");
+        }
         result = shutdown_signal() => {
             if let Err(error) = result {
                 log::error!("Shutdown signal listener failed: {error}");
@@ -299,6 +304,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let _ = shutdown_tx.send(true);
+    if !dispatcher_stopped && dispatcher_shutdown.shutdown().is_ok() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), &mut dispatcher).await;
+    }
     ai_task.await?;
     if let Err(error) = scheduler_task.await {
         log::error!("Scheduler task could not be joined: {error}");

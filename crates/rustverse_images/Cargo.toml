@@ -14,7 +14,11 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 tempfile = "3"
 sha2 = "0.11"
-tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "process", "time"] }
+tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "process", "sync", "time"] }
+
+[[bin]]
+name = "rustverse-images"
+path = "src/main.rs"
 
 [features]
 render-season = []

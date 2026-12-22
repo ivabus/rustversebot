@@ -382,7 +382,11 @@ pub async fn fetch_all_users(cookie: &str, db: &Db) -> anyhow::Result<FetchSumma
     users.sort_unstable_by(|a, b| a.uid.cmp(&b.uid));
 
     let mut summary = FetchSummary::default();
-    for registrations in users.chunk_by(|a, b| a.uid == b.uid) {
+    let spacing = SchedulerSettings::from_env().request_spacing;
+    for (index, registrations) in users.chunk_by(|a, b| a.uid == b.uid).enumerate() {
+        if index > 0 {
+            tokio::time::sleep(spacing).await;
+        }
         let result = fetch_one_inner(&client, &registrations[0].uid, registrations, db).await;
         summary.record(result, registrations.len());
     }
@@ -487,15 +491,7 @@ async fn fetch_one_inner(
         Err(error) => Err(error),
     };
 
-    let outcome = fetch_outcome(da, shiyu)?;
-    if matches!(
-        outcome,
-        FetchOutcome::Complete | FetchOutcome::Partial { .. }
-    ) {
-        cache_avatar_names(client, uid, db).await;
-    }
-
-    Ok(outcome)
+    fetch_outcome(da, shiyu).map_err(Into::into)
 }
 
 async fn retry_hoyolab<T, F, Fut>(mut request: F) -> Result<T, rustverse::error::HoyoverseError>
@@ -515,24 +511,6 @@ where
                 tokio::time::sleep(settings.retry_base_delay * factor).await;
                 attempt += 1;
             }
-        }
-    }
-}
-
-async fn cache_avatar_names(client: &rustverse::client::zzz::ZZZClient, uid: &str, db: &Db) {
-    match client.get_avatar_list(uid, None).await {
-        Ok(list) => {
-            let names: Vec<(i64, &str)> = list
-                .avatar_list
-                .iter()
-                .map(|a| (a.id, a.name_mi18n.as_str()))
-                .collect();
-            if let Err(e) = db.cache_avatars(uid, &names).await {
-                log::debug!("Failed to cache avatars for {uid}: {e}");
-            }
-        }
-        Err(e) => {
-            log::debug!("Avatar list fetch failed for {uid}: {e}");
         }
     }
 }

@@ -216,23 +216,23 @@ impl Index {
             "Specialty and element filters apply to agents only"
         );
         let terms = query.trim().to_lowercase();
+        let specialty_filter = specialty.map(|s| s.trim().to_lowercase());
+        let element_filter = element.map(|s| s.trim().to_lowercase());
         let id = terms.parse::<u64>().ok();
         let mut hits: Vec<_> = self
             .entries
             .iter()
             .filter(|e| {
-                specialty.is_none_or(|s| {
+                specialty_filter.as_ref().is_none_or(|s| {
                     e.specialty
                         .as_ref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(s.trim()))
+                        .is_some_and(|name| name.to_lowercase() == *s)
                 })
             })
             .filter(|e| {
-                element.is_none_or(|s| {
-                    e.elements
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(s.trim()))
-                })
+                element_filter
+                    .as_ref()
+                    .is_none_or(|s| e.elements.iter().any(|name| name.to_lowercase() == *s))
             })
             .filter(|e| Some(e.id) == id || terms.split_whitespace().all(|s| e.search.contains(s)))
             .collect();
@@ -465,5 +465,40 @@ mod tests {
                 .unwrap()["total"],
             0
         );
+    }
+
+    #[test]
+    fn localized_cyrillic_filters_match_case_insensitively() {
+        let layout = json!({"type":"data","nodes":[{"data":[{"language":1,"revisions":2},"ru",{"current":3},{"branch":4,"version":5,"design_revision":6},"release","3.4.0",1]}]});
+        let chunk = json!({"type":"chunk","data":[
+            {"data":1},
+            {"entries":2,"filters":3},
+            [18],
+            [4, 5],
+            {"id":6,"options":7},
+            {"id":8,"options":9},
+            "specialty_id",
+            {"3":10},
+            "element_ids",
+            {"202":11},
+            {"name":12},
+            {"name":13},
+            "Аномалия",
+            "Лёд",
+            3,
+            [16],
+            202,
+            "Мияби",
+            {"id":19,"slug":20,"name":21,"search_data":20,"specialty_id":14,"element_ids":15},
+            1091,
+            "miyabi",
+            {"text":17}
+        ]});
+        let index = Index::decode(&format!("{layout}\n{chunk}"), "ru", "release_3.4.0_1").unwrap();
+        let found = index
+            .search(Category::Agents, "", 0, Some("аномалия"), Some("лёд"))
+            .unwrap();
+        assert_eq!(found["total"], 1);
+        assert_eq!(found["matches"][0]["id"], 1091);
     }
 }

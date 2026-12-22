@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use tracing::Instrument;
 
 #[derive(Clone, Debug)]
 pub struct AgentChange {
@@ -200,24 +201,51 @@ pub async fn compare_revisions(client: &Client, prev: &str, cur: &str) -> Result
         current: cur.into(),
         agents: Vec::new(),
     };
-    for (entry, status) in candidates.into_values() {
-        let mut agent = AgentChange {
-            id: entry.id,
-            name: entry.name,
-            slug: entry.slug,
-            status: status.into(),
-            forms: Vec::new(),
-            assets_changed: false,
-        };
-        if status == "updated" {
-            let (_, en, cn) = report_snapshots(client, &revision, &agent).await?;
-            agent.assets_changed = endpoint_assets_changed(&en);
-            if ![en, cn].into_iter().any(agent_data_changed) {
+    const PARALLEL_SNAPSHOTS: usize = 6;
+    let mut jobs = tokio::task::JoinSet::new();
+    let mut iter = candidates.into_values();
+    loop {
+        while jobs.len() < PARALLEL_SNAPSHOTS {
+            let Some((entry, status)) = iter.next() else {
+                break;
+            };
+            let agent = AgentChange {
+                id: entry.id,
+                name: entry.name,
+                slug: entry.slug,
+                status: status.into(),
+                forms: Vec::new(),
+                assets_changed: false,
+            };
+            if status != "updated" {
+                revision.agents.push(agent);
                 continue;
             }
+            let client = client.clone();
+            let pair = Revision {
+                previous: revision.previous.clone(),
+                current: revision.current.clone(),
+                agents: Vec::new(),
+            };
+            jobs.spawn(
+                async move {
+                    let (_, en, cn) = report_snapshots(&client, &pair, &agent).await?;
+                    let mut agent = agent;
+                    agent.assets_changed = endpoint_assets_changed(&en);
+                    let changed = [en, cn].into_iter().any(agent_data_changed);
+                    anyhow::Ok(changed.then_some(agent))
+                }
+                .in_current_span(),
+            );
         }
-        revision.agents.push(agent);
+        let Some(result) = jobs.join_next().await else {
+            break;
+        };
+        if let Some(agent) = result?? {
+            revision.agents.push(agent);
+        }
     }
+    revision.agents.sort_by_key(|agent| agent.id);
     Ok(revision)
 }
 

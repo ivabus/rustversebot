@@ -8,7 +8,7 @@
 #let input = json("input.json");
 #for (n, player) in input.top.enumerate() {
   rect(stroke: white, width: 100%, inset: 10pt, radius: 10pt)[
-    #(n + 1). #player.nickname
+    #pad(right: if player.hard_score != 0 { 125pt } else { 85pt })[#(n + 1). #player.nickname]
     #place(right + horizon)[#player.total_score]
     #place(right + horizon, dx: -64pt)[#(player.stars + player.at("hard_stars", default: 0)) x]
     #place(right + horizon, dx: -45pt)[#image("images/star-icon.png")]

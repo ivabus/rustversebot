@@ -59,7 +59,7 @@ impl<'a> BotTemplateSender<'a> {
         keyboard: InlineKeyboardMarkup,
     ) -> anyhow::Result<Message> {
         let rendered = self.templates.render(template, data)?;
-        validate_length(template, &rendered.text, MESSAGE_LIMIT, "message")?;
+        validate_rendered_length(template, &rendered, MESSAGE_LIMIT, "message")?;
         let mode = rendered.parse_mode();
         let mut request = self
             .bot
@@ -169,7 +169,7 @@ fn season_album(
         .map(InputMediaPhoto::new)
         .collect::<Vec<_>>();
     if let Some(caption) = caption {
-        validate_length("season album", &caption.text, CAPTION_LIMIT, "caption")?;
+        validate_rendered_length("season album", caption, CAPTION_LIMIT, "caption")?;
         media[0].caption = Some(caption.text.clone());
         media[0].parse_mode = caption.parse_mode();
     }
@@ -190,17 +190,7 @@ async fn send_rendered_to_thread(
     thread: Option<teloxide::types::ThreadId>,
     rendered: RenderedTemplate,
 ) -> anyhow::Result<Message> {
-    // Telegram applies its limit after parsing entities. Escaped code and URLs
-    // can make the HTML source substantially longer than its visible text.
-    if rendered.parse_mode() == Some(ParseMode::Html) && rendered.text.len() > MESSAGE_LIMIT {
-        let visible = scraper::Html::parse_fragment(&rendered.text)
-            .root_element()
-            .text()
-            .collect::<String>();
-        validate_length("composed", &visible, MESSAGE_LIMIT, "message")?;
-    } else {
-        validate_length("composed", &rendered.text, MESSAGE_LIMIT, "message")?;
-    }
+    validate_rendered_length("composed", &rendered, MESSAGE_LIMIT, "message")?;
 
     let mode = selected_parse_mode(&rendered);
     let mut request = bot.send_message(chat_id, rendered.text);
@@ -229,7 +219,7 @@ async fn send_card(
     rendered: RenderedTemplate,
     keyboard: Option<InlineKeyboardMarkup>,
 ) -> anyhow::Result<Message> {
-    validate_length("composed", &rendered.text, CAPTION_LIMIT, "photo caption")?;
+    validate_rendered_length("composed", &rendered, CAPTION_LIMIT, "photo caption")?;
     let mode = selected_parse_mode(&rendered);
     let mut request = bot
         .send_photo(chat_id, photo.clone())
@@ -264,13 +254,36 @@ fn selected_parse_mode(rendered: &RenderedTemplate) -> Option<ParseMode> {
     rendered.parse_mode()
 }
 
+// Telegram applies its limit in UTF-16 code units after parsing HTML entities.
+// Escaped code and URLs can make the HTML source substantially longer than its visible text.
+fn validate_rendered_length(
+    template: &str,
+    rendered: &RenderedTemplate,
+    limit: usize,
+    destination: &str,
+) -> anyhow::Result<()> {
+    // UTF-8 byte length is always >= visible UTF-16 code units, so short strings never exceed limit.
+    if rendered.text.len() <= limit {
+        return Ok(());
+    }
+    if rendered.parse_mode() == Some(ParseMode::Html) {
+        let visible = scraper::Html::parse_fragment(&rendered.text)
+            .root_element()
+            .text()
+            .collect::<String>();
+        validate_length(template, &visible, limit, destination)
+    } else {
+        validate_length(template, &rendered.text, limit, destination)
+    }
+}
+
 fn validate_length(
     template: &str,
     text: &str,
     limit: usize,
     destination: &str,
 ) -> anyhow::Result<()> {
-    let length = text.chars().count();
+    let length = text.encode_utf16().count();
     if length > limit {
         bail!(
             "rendered template {template} is too long for a Telegram {destination}: \
@@ -366,5 +379,21 @@ mod tests {
 
         assert!(error.to_string().contains("oversized"));
         assert!(error.to_string().contains("5 characters (limit 4)"));
+        // Supplementary-plane emoji occupy two UTF-16 code units in Telegram.
+        assert!(validate_length("emoji", "🌙🌙", 4, "caption").is_ok());
+        assert!(validate_length("emoji", "🌙🌙🌙", 4, "caption").is_err());
+        let html_caption = RenderedTemplate {
+            text: format!(
+                "<a href=\"https://example.org/{}\">Короткая подпись</a>",
+                "a".repeat(1100)
+            ),
+            format: TemplateFormat::Html,
+        };
+        assert!(super::validate_rendered_length("link", &html_caption, 1024, "caption").is_ok());
+        let oversized_html = RenderedTemplate {
+            text: "<b>🌙🌙🌙</b>".to_owned(),
+            format: TemplateFormat::Html,
+        };
+        assert!(super::validate_rendered_length("emoji", &oversized_html, 4, "caption").is_err());
     }
 }

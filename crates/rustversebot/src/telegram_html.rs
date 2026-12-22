@@ -229,7 +229,21 @@ pub fn chunks(question: &str, markdown: &str, limit: usize) -> Vec<String> {
                     out.write(&text, &styles);
                 }
             }
-            Event::Code(text) => out.write(&text, &[Entity::new("<code>", "</code>")]),
+            Event::Code(text) => {
+                if styles.iter().any(|e| e.close == "</a>") {
+                    // Telegram forbids nesting `<code>` inside `<a>`; keep the link intact.
+                    out.write(&text, &styles);
+                } else {
+                    // Telegram allows `<code>` inside `<blockquote>`, but not inside inline styles.
+                    let mut code_styles: Vec<Entity> = styles
+                        .iter()
+                        .filter(|e| e.close == "</blockquote>")
+                        .cloned()
+                        .collect();
+                    code_styles.push(Entity::new("<code>", "</code>"));
+                    out.write(&text, &code_styles);
+                }
+            }
             Event::SoftBreak | Event::HardBreak => out.break_lines = 1,
             Event::Rule => {
                 out.break_lines = 1;
@@ -322,6 +336,24 @@ mod tests {
         assert_eq!(
             chunks("", markdown, MESSAGE_LIMIT),
             ["<b>Сейчас</b>\n\n• Рокси\n\n• Рина\n\n<b>После патча</b>\n\n1. Диски\n2. Команда"]
+        );
+    }
+
+    #[test]
+    fn inline_code_respects_telegram_nesting_rules() {
+        let markdown = concat!(
+            "> Цитата про `Refringe` и **жирный `код`** в бою\n\n",
+            "Ссылка [`beta_3.4`](https://example.org) и [патч `3.4` тут](https://example.org)\n\n",
+            "**Заголовок `v1` внутри**"
+        );
+        assert_eq!(
+            chunks("", markdown, MESSAGE_LIMIT),
+            [concat!(
+                "<blockquote>Цитата про <code>Refringe</code> и <b>жирный </b><code>код</code> в бою</blockquote>\n\n",
+                "Ссылка <a href=\"https://example.org/\">beta_3.4</a> и ",
+                "<a href=\"https://example.org/\">патч 3.4 тут</a>\n\n",
+                "<b>Заголовок </b><code>v1</code><b> внутри</b>"
+            )]
         );
     }
 }

@@ -97,7 +97,15 @@ async fn trace_request(req: Request, next: axum::middleware::Next) -> Response {
         otel.kind = "server", http.route = route, http.request.method = method,
         http.response.status_code = tracing::field::Empty, otel.status_code = tracing::field::Empty);
     async move {
-        let response = next.run(req).await;
+        let mut response = next.run(req).await;
+        response
+            .headers_mut()
+            .entry(header::X_CONTENT_TYPE_OPTIONS)
+            .or_insert(header::HeaderValue::from_static("nosniff"));
+        response
+            .headers_mut()
+            .entry(header::X_FRAME_OPTIONS)
+            .or_insert(header::HeaderValue::from_static("DENY"));
         let status = response.status();
         tracing::Span::current().record("http.response.status_code", i64::from(status.as_u16()));
         if status.is_server_error() {
@@ -110,11 +118,12 @@ async fn trace_request(req: Request, next: axum::middleware::Next) -> Response {
 }
 
 async fn index() -> Html<String> {
-    Html(
+    static PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         INDEX
             .replace("/*__STYLE__*/", STYLE)
-            .replace("/*__SCRIPT__*/", SCRIPT),
-    )
+            .replace("/*__SCRIPT__*/", SCRIPT)
+    });
+    Html(PAGE.clone())
 }
 
 #[derive(Serialize)]
@@ -287,6 +296,7 @@ mod tests {
     async fn dashboard_is_self_contained_and_accessible() {
         let Html(page) = index().await;
         assert!(page.contains("<meta name=\"viewport\""));
+        assert!(page.contains("Content-Security-Policy"));
         assert!(page.contains("aria-live=\"polite\""));
         assert!(page.contains("<style>:root"));
         assert!(page.contains("history-form"));
@@ -331,6 +341,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), expected, "unexpected status for {uri}");
+            assert_eq!(
+                response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff"
+            );
+            assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
         }
     }
 
@@ -529,7 +544,7 @@ mod tests {
             ("GET", "/api/admin/sessions"),
             ("GET", "/api/admin/sessions/-31/2"),
         ] {
-            for token in [None, Some("wrong")] {
+            for token in [None, Some("wrong"), Some("test-key-extra"), Some("")] {
                 let res = admin_request(&app, method, path, token, body).await;
                 assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
                 assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");

@@ -35,12 +35,14 @@ pub async fn command_handler(
     state: Arc<BotState>,
 ) -> anyhow::Result<()> {
     let chat_id = msg.chat.id;
+    let is_private = msg.chat.is_private();
+    let is_cookie = matches!(cmd, Command::Cookie(_));
     let address = crate::agent::MessageAddress::from(&msg);
     if let Err(error) = state.db.observe_chat(chat_id.0, msg.chat.title()).await {
         log::warn!("Could not update the chat directory: {error:#}");
     }
 
-    match cmd {
+    let result = match cmd {
         Command::Start => cmd_start(&bot, chat_id, &state).await,
         Command::Register(uid) => cmd_register(&bot, msg, &uid, &state).await,
         Command::Unregister(uid) => cmd_unregister(&bot, chat_id, &uid, &state).await,
@@ -127,9 +129,17 @@ pub async fn command_handler(
         Command::Da(uid) => cmd_detail_command(&bot, chat_id, "da", Some(&uid), &state).await,
         Command::Shiyu(uid) => cmd_detail_command(&bot, chat_id, "sd", Some(&uid), &state).await,
         Command::Uids => cmd_uids(&bot, chat_id, &state).await,
-    }?;
+    };
 
-    if !state.prompts.needs_question(address) {
+    if is_cookie {
+        let _ = bot
+            .delete_message(chat_id, address.message_id)
+            .traced()
+            .await;
+    }
+    result?;
+
+    if !is_cookie && !is_private && !state.prompts.needs_question(address) {
         let _ = bot
             .delete_message(chat_id, address.message_id)
             .traced()
@@ -190,7 +200,9 @@ pub async fn missing_endgame_command_handler(
         .reply_markup(keyboard)
         .traced()
         .await?;
-    let _ = bot.delete_message(msg.chat.id, msg.id).traced().await;
+    if !msg.chat.is_private() {
+        let _ = bot.delete_message(msg.chat.id, msg.id).traced().await;
+    }
     Ok(())
 }
 
@@ -214,7 +226,9 @@ pub async fn missing_detail_command_handler(
         return Ok(());
     };
     send_uid_choice(&bot, msg.chat.id, kind, &state).await?;
-    let _ = bot.delete_message(msg.chat.id, msg.id).traced().await;
+    if !msg.chat.is_private() {
+        let _ = bot.delete_message(msg.chat.id, msg.id).traced().await;
+    }
     Ok(())
 }
 
@@ -1050,142 +1064,6 @@ async fn cmd_uids(bot: &Bot, chat_id: ChatId, state: &BotState) -> anyhow::Resul
         .await?;
 
     Ok(())
-}
-
-// ── Template data helpers ──
-
-fn fmt_agent(av: &rustverse::models::zzz::ZZZAvatar) -> String {
-    let name = rustverse::client::agent_cache::resolve_name(av.id);
-    let show_rank = match av.rarity.as_str() {
-        "S" => av.rank != 0,
-        "A" => av.rank != 6,
-        _ => true,
-    };
-    if show_rank {
-        format!(
-            "{name} ({rarity}, lv{lv}, M{rank})",
-            name = name,
-            rarity = av.rarity,
-            lv = av.level,
-            rank = av.rank
-        )
-    } else {
-        format!(
-            "{name} ({rarity}, lv{lv})",
-            name = name,
-            rarity = av.rarity,
-            lv = av.level
-        )
-    }
-}
-
-/// Convert Deadly Assault API data into template variables for `da_detail`.
-#[allow(dead_code)]
-fn prepare_da_data(data: &rustverse::models::zzz::ZZZDeadlyAssault) -> serde_json::Value {
-    let rooms: Vec<serde_json::Value> = data
-        .list
-        .iter()
-        .enumerate()
-        .map(|(i, room)| {
-            let boss_name = room.boss.first().map(|b| b.name.as_str()).unwrap_or("?");
-            let buffs: Vec<&str> = room
-                .buffer
-                .iter()
-                .filter_map(|b| b.title.as_deref())
-                .collect();
-            let buffs_str = if buffs.is_empty() {
-                None
-            } else {
-                Some(buffs.join(", "))
-            };
-            let agents_str: String = room
-                .avatar_list
-                .iter()
-                .map(fmt_agent)
-                .collect::<Vec<_>>()
-                .join(", ");
-
-            serde_json::json!({
-                "index": i + 1,
-                "boss_name": boss_name,
-                "star": room.star.unwrap_or(0),
-                "score": room.score.unwrap_or(0),
-                "buffs": buffs_str,
-                "agents": agents_str,
-            })
-        })
-        .collect();
-
-    let rank_percent = data.rank_percent.map(|rp| format!("{:.2}", rp / 100.0));
-
-    serde_json::json!({
-        "nick_name": data.nick_name.as_deref().unwrap_or("?"),
-        "total_star": data.total_star.unwrap_or(0),
-        "total_score": data.total_score.unwrap_or(0),
-        "rank_percent": rank_percent,
-        "rooms": rooms,
-    })
-}
-
-/// Convert Shiyu Defense API data into template variables for `shiyu_detail`.
-#[allow(dead_code)]
-fn prepare_shiyu_data(
-    data: &rustverse::models::zzz::ZZZShiyuDefense,
-    nick: &str,
-) -> serde_json::Value {
-    let score = data.brief.as_ref().and_then(|b| b.score);
-    let max_score = data.brief.as_ref().and_then(|b| b.max_score);
-    let rating = data.brief.as_ref().and_then(|b| b.rating.as_deref());
-    let rank_percent = data
-        .brief
-        .as_ref()
-        .and_then(|b| b.rank_percent)
-        .map(|rp| format!("{:.2}", rp as f64 / 100.0));
-
-    let rooms: Vec<serde_json::Value> = data
-        .layers
-        .get("fifth_layer_detail")
-        .or_else(|| data.layers.get("fitfh_layer_detail"))
-        .map(|layer| {
-            layer
-                .layer_challenge_info_list
-                .iter()
-                .enumerate()
-                .map(|(i, ch)| {
-                    let agents_str: Option<String> = if ch.avatar_list.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            ch.avatar_list
-                                .iter()
-                                .map(fmt_agent)
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                        )
-                    };
-                    let buff = ch.buffer.as_ref().and_then(|b| b.title.as_deref());
-
-                    serde_json::json!({
-                        "index": i + 1,
-                        "score": ch.score.unwrap_or(0),
-                        "max_score": ch.max_score.unwrap_or(0),
-                        "rating": ch.rating.as_deref().unwrap_or("?"),
-                        "agents": agents_str,
-                        "buff": buff,
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    serde_json::json!({
-        "nick_name": nick,
-        "score": score,
-        "max_score": max_score,
-        "rating": rating,
-        "rank_percent": rank_percent,
-        "rooms": rooms,
-    })
 }
 
 // ── Helpers ──

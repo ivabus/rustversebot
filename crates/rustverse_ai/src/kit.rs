@@ -200,9 +200,11 @@ impl KitTools {
             regex::Regex::new(r"\b(?:beta|release|creator)_[0-9]+\.[0-9]+\.[0-9]+_[0-9]+\b")
                 .unwrap()
         });
+        static NANOKA: std::sync::LazyLock<nanoka::NanokaClient> =
+            std::sync::LazyLock::new(nanoka::NanokaClient::new);
         let mut tools = Self::new(client);
         tools.pinned = EXACT.find(question).map(|v| v.as_str().to_owned());
-        tools.seasons = Some(crate::seasons::SeasonTools::new(nanoka::NanokaClient::new()));
+        tools.seasons = Some(crate::seasons::SeasonTools::new(NANOKA.clone()));
         tools
     }
 

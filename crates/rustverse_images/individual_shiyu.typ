@@ -26,17 +26,25 @@
 
     #set text(size: 9pt)
 
+    #let zone = season.zone.at(str(room.layer_id), default: none)
+    #let room_data = if zone != none and zone.layer_room.len() > 0 {
+      zone.layer_room.at(str(room.layer_id), default: zone.layer_room.values().first())
+    } else {
+      none
+    }
     #(
-      season
-        .zone
-        .at(str(room.layer_id))
-        .layer_room
-        .at(str(room.layer_id))
-        .monster_list
-        .values()
-        .sorted(key: a => a.stats.at("hp"))
-        .last()
-        .name
+      if room_data != none and room_data.monster_list.len() > 0 {
+        room_data
+          .monster_list
+          .values()
+          .sorted(key: a => a.stats.at("hp"))
+          .last()
+          .name
+      } else if zone != none and zone.at("name", default: "") != "" {
+        zone.name
+      } else {
+        "—"
+      }
     )
 
     #columns(3)[

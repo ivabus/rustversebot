@@ -192,10 +192,24 @@ async fn cmd_show(
         }
         AnySeasonDetail::Boss(d) => {
             print_season_header(d.id, &d.name, type_label, None, None);
-            if let Some(zone_map) = d.zones() {
-                print_zones(client, zone_map, print_images);
-            } else {
+            if d.modes.is_empty() {
                 println!("(no zones)");
+            } else {
+                for (mode_index, mode) in d.modes.iter().enumerate() {
+                    if d.modes.len() > 1 {
+                        println!(
+                            "--- Mode {} (id={}, zone_type={}) ---",
+                            mode_index + 1,
+                            mode.id,
+                            mode.zone_type
+                        );
+                    }
+                    if mode.zone.is_empty() {
+                        println!("(no zones)");
+                    } else {
+                        print_zones(client, &mode.zone, print_images);
+                    }
+                }
             }
 
             if let Some(level_opt) = scaled {
@@ -376,39 +390,47 @@ fn print_zones(
     }
 }
 
-/// Print computed final stats using boss_adjust scaling.
+/// Print computed final stats using boss_adjust scaling across all modes.
 fn print_scaled_stats(detail: &nanoka::types::BossSeasonDetail, level_opt: Option<usize>) {
-    let rates = detail.level_rates(0);
-    if rates.is_empty() {
-        println!("(no boss_adjust data available for scaling)");
-        return;
-    }
+    let mut any_rates = false;
+    for (mode_index, mode) in detail.modes.iter().enumerate() {
+        let rates = detail.level_rates(mode_index);
+        if rates.is_empty() {
+            continue;
+        }
+        any_rates = true;
 
-    let max_level = rates.len();
-    let level = level_opt.unwrap_or(max_level);
-    let level = level.clamp(1, max_level);
+        let max_level = rates.len();
+        let level = level_opt.unwrap_or(max_level).clamp(1, max_level);
 
-    println!("\n=== Scaled Boss Stats (level {level}/{max_level}) ===");
-    println!("Level rates: {} entries loaded", rates.len());
+        if detail.modes.len() > 1 {
+            println!(
+                "\n=== Scaled Boss Stats [mode {}, zone_type={}] (level {level}/{max_level}) ===",
+                mode_index + 1,
+                mode.zone_type
+            );
+        } else {
+            println!("\n=== Scaled Boss Stats (level {level}/{max_level}) ===");
+        }
+        println!("Level rates: {} entries loaded", rates.len());
 
-    let rate = &rates[level - 1];
-    println!(
-        "Rates at level {level}: hp_rate={}, atk_rate={}, points={}",
-        rate.hp_rate, rate.atk_rate, rate.points
-    );
+        let rate = &rates[level - 1];
+        println!(
+            "Rates at level {level}: hp_rate={}, atk_rate={}, points={}",
+            rate.hp_rate, rate.atk_rate, rate.points
+        );
 
-    if let Some(zones) = detail.zones() {
-        let mut zone_ids: Vec<&String> = zones.keys().collect();
+        let mut zone_ids: Vec<&String> = mode.zone.keys().collect();
         zone_ids.sort_by_key(|k| k.parse::<u64>().unwrap_or(0));
 
         for zone_id in zone_ids {
-            let zone = &zones[zone_id];
+            let zone = &mode.zone[zone_id];
             for room in zone.layer_room.values() {
                 for monster in room.monster_list.values() {
                     let api_hp = monster.stats.hp;
                     let api_atk = monster.stats.attack;
 
-                    if let Some(scaled) = detail.scale_stats(api_hp, api_atk, level, 0) {
+                    if let Some(scaled) = detail.scale_stats(api_hp, api_atk, level, mode_index) {
                         println!(
                             "  {name} (ID {id}):\n    API:  HP={api_hp:.0}  ATK={api_atk:.0}\n    Lv.{level}: HP={hp:.0}  ATK={atk:.0}  Points={pts}",
                             name = monster.name,
@@ -419,7 +441,7 @@ fn print_scaled_stats(detail: &nanoka::types::BossSeasonDetail, level_opt: Optio
                         );
                     }
 
-                    if let Some(range) = detail.scale_stats_range(api_hp, api_atk, 0) {
+                    if let Some(range) = detail.scale_stats_range(api_hp, api_atk, mode_index) {
                         println!(
                             "    Range: HP {hp_min:.0} → {hp_max:.0}  ATK {atk_r:.0}  Points {pts_min} → {pts_max}",
                             hp_min = range.hp_min,
@@ -432,6 +454,10 @@ fn print_scaled_stats(detail: &nanoka::types::BossSeasonDetail, level_opt: Optio
                 }
             }
         }
+    }
+
+    if !any_rates {
+        println!("(no boss_adjust data available for scaling)");
     }
 }
 
