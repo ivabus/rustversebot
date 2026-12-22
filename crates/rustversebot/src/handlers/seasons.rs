@@ -12,8 +12,15 @@ use rustverse_images::season_dates;
 use std::collections::HashMap;
 use teloxide::{
     prelude::*,
-    types::{InlineKeyboardButton, InlineKeyboardMarkup, InputFile},
+    types::{InlineKeyboardButton, InlineKeyboardMarkup, InputFile, ThreadId},
 };
+
+fn endgame_display_name(endgame_type: EndgameType) -> &'static str {
+    match endgame_type {
+        EndgameType::DeadlyAssault => "Deadly Assault",
+        EndgameType::ShiyuDefence => "Shiyu Defense",
+    }
+}
 
 fn position_labels(position: SeasonPosition) -> (&'static str, &'static str) {
     match position {
@@ -112,37 +119,47 @@ async fn endgame_season_keyboard(
 pub(super) async fn cmd_endgame(
     bot: &Bot,
     chat_id: ChatId,
+    thread: Option<ThreadId>,
     id: &str,
     state: &BotState,
 ) -> anyhow::Result<()> {
-    let id = id.parse::<u64>().ok();
+    let id = id.trim().parse::<u64>().ok();
     let endgame_type = id.and_then(EndgameType::from_id);
     let Some((id, endgame_type)) = id.zip(endgame_type) else {
         BotTemplateSender::new(bot, &state.templates)
-            .send_message(chat_id, "endgame_unavailable", &())
+            .send_to_thread(chat_id, thread, "endgame_unavailable", &())
             .await?;
         return Ok(());
     };
     let Some(season) = find_endgame_season(endgame_type, id, state).await? else {
         BotTemplateSender::new(bot, &state.templates)
-            .send_message(chat_id, "endgame_unavailable", &())
+            .send_to_thread(chat_id, thread, "endgame_unavailable", &())
             .await?;
         return Ok(());
     };
-    send_endgame_info(bot, chat_id, endgame_type, &season, state).await
+    send_endgame_info(bot, chat_id, thread, endgame_type, &season, state).await
 }
 
 async fn send_endgame_info(
     bot: &Bot,
     chat_id: ChatId,
+    thread: Option<ThreadId>,
     endgame_type: EndgameType,
     season: &IndexedSeason,
     state: &BotState,
 ) -> anyhow::Result<()> {
     let (begin, end) = season_dates(season);
     let cards = render_season(&state.nanoka, endgame_type, season.id, &begin, &end).await?;
+    let caption = state.templates.render(
+        "endgame_season",
+        &serde_json::json!({
+            "endgame": endgame_display_name(endgame_type),
+            "season_id": season.id,
+            "begin": begin,
+        }),
+    )?;
     BotTemplateSender::new(bot, &state.templates)
-        .send_season_cards(chat_id, &cards, None)
+        .send_season_cards_to_thread(chat_id, thread, &cards, Some(&caption))
         .await
 }
 
@@ -174,6 +191,7 @@ pub(crate) async fn render_season(
 pub(super) async fn cmd_endgame_pair(
     bot: &Bot,
     chat_id: ChatId,
+    thread: Option<ThreadId>,
     position: SeasonPosition,
     state: &BotState,
 ) -> anyhow::Result<()> {
@@ -184,12 +202,14 @@ pub(super) async fn cmd_endgame_pair(
     let deadly = select_indexed_season(&deadly_index, EndgameType::DeadlyAssault, 9, position, now);
     let shiyu = select_indexed_season(&shiyu_index, EndgameType::ShiyuDefence, 1, position, now);
     let (Some(deadly), Some(shiyu)) = (deadly, shiyu) else {
-        bot.send_message(
-            chat_id,
-            format!("Не удалось найти полную пару сезонов для /{}.", command),
-        )
-        .traced()
-        .await?;
+        BotTemplateSender::new(bot, &state.templates)
+            .send_to_thread(
+                chat_id,
+                thread,
+                "endgame_pair_unavailable",
+                &serde_json::json!({ "command": command }),
+            )
+            .await?;
         return Ok(());
     };
 
@@ -220,7 +240,7 @@ pub(super) async fn cmd_endgame_pair(
         }),
     )?;
     BotTemplateSender::new(bot, &state.templates)
-        .send_season_cards(chat_id, &cards, Some(&caption))
+        .send_season_cards_to_thread(chat_id, thread, &cards, Some(&caption))
         .await
 }
 
@@ -278,13 +298,14 @@ pub(super) async fn handle_endgame_callback(
         return Ok(());
     };
     let chat_id = message.chat().id;
+    let thread = message.regular_message().and_then(crate::agent::topic);
     match callback {
         EndgameCallback::Mode(endgame_type) => {
             bot.answer_callback_query(query.id).traced().await?;
             let keyboard = endgame_season_keyboard(endgame_type, state).await?;
             let rendered = state.templates.render(
                 "endgame_choose_season",
-                &serde_json::json!({ "endgame": endgame_type.to_string() }),
+                &serde_json::json!({ "endgame": endgame_display_name(endgame_type) }),
             )?;
             let parse_mode = rendered
                 .parse_mode()
@@ -305,13 +326,18 @@ pub(super) async fn handle_endgame_callback(
                 return Ok(());
             };
             bot.answer_callback_query(query.id).traced().await?;
-            send_endgame_info(bot, chat_id, endgame_type, &season, state).await?;
+            send_endgame_info(bot, chat_id, thread, endgame_type, &season, state).await?;
         }
     }
     Ok(())
 }
 
-pub(super) async fn cmd_status(bot: &Bot, chat_id: ChatId, state: &BotState) -> anyhow::Result<()> {
+pub(super) async fn cmd_status(
+    bot: &Bot,
+    chat_id: ChatId,
+    thread: Option<ThreadId>,
+    state: &BotState,
+) -> anyhow::Result<()> {
     let tracked = state.db.get_all_users().await?.len();
     let (deadly_index, shiyu_index) =
         tokio::try_join!(state.nanoka.get_boss_seasons(), state.nanoka.get_seasons())?;
@@ -347,7 +373,7 @@ pub(super) async fn cmd_status(bot: &Bot, chat_id: ChatId, state: &BotState) -> 
         .templates
         .render("status", &serde_json::json!({ "seasons": seasons }))?;
     BotTemplateSender::new(bot, &state.templates)
-        .send_rendered_message(chat_id, rendered)
+        .send_rendered_to_thread(chat_id, thread, rendered)
         .await?;
 
     Ok(())

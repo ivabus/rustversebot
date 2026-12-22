@@ -43,13 +43,33 @@ const MODEL: &str = "gpt-4o";
 const INPUT_LIMIT: usize = 128_000 - 8192;
 
 fn tokens(body: &Value) -> usize {
-    6400 + 30_000
-        * body["input"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|i| i["type"] == "function_call_output")
-            .count()
+    let tool_outputs: usize = body["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            if item["type"] == "function_call_output" {
+                return 1;
+            }
+            if item["role"] != "user" {
+                return 0;
+            }
+            let single = item["content"]
+                .as_str()
+                .filter(|t| t.starts_with("[tool "))
+                .into_iter()
+                .count();
+            let parts = item["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["text"].as_str())
+                .filter(|t| t.starts_with("[tool "))
+                .count();
+            single + parts
+        })
+        .sum();
+    6400 + 30_000 * tool_outputs
 }
 
 fn message(text: &str) -> Value {
@@ -342,7 +362,12 @@ impl HttpClientExt for Fixture {
                 assert_eq!(input.len(), 2);
                 let question = &input[1];
                 assert_eq!(question["role"], "user");
-                assert_eq!(question["content"][0]["text"], self.question);
+                let q_text = question["content"][0]["text"].as_str().unwrap();
+                assert!(
+                    q_text == self.question
+                        || serde_json::from_str::<Value>(q_text)
+                            .is_ok_and(|v| v["question"] == self.question)
+                );
                 assert_eq!(
                     question["content"][1]["image_url"],
                     "data:image/jpeg;base64,/9j/"
@@ -737,6 +762,90 @@ async fn compute_can_combine_call_history_and_explicit_bindings() {
         kit.lock().await.calls[2]["result"]["error"],
         err.to_string()
     );
+}
+
+#[tokio::test]
+async fn notebook_cells_persist_functions_variables_and_track_dynamic_sources() {
+    let mut kit = KitTools::for_question(Client::new(), QUESTION);
+    kit.seasons = Some(SeasonTools::fixture());
+    let kit = Mutex::new(kit);
+
+    let season = KitTools::dispatch(
+        &kit,
+        "get_endgame_season",
+        json!({"mode":"shiyu_defense","season":"62053","selector":"/zones/0/zone/monster_level"}),
+    )
+    .await
+    .unwrap();
+    let src = season["source"].as_str().unwrap().to_owned();
+
+    let cell1 = KitTools::dispatch(
+        &kit,
+        "compute",
+        json!({
+            "bindings": [],
+            "script": r#"
+                let src = sources()[0];
+                let zones = doc(src, "/zones");
+                fn scale_lvl(lvl, bonus) { (lvl.to_float() * bonus).round().to_int() }
+                let levels = values(src, "/zones/*/zone/monster_level").map(|l| l.to_int());
+                print(`loaded ${len(zones)} zones from ${src}`);
+                #{ src: src, levels: levels, first_scaled: scale_lvl(levels[0], 1.1) }
+            "#
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cell1["result"]["src"], src);
+    assert_eq!(cell1["result"]["first_scaled"], 66);
+    assert_eq!(
+        cell1["stdout"],
+        json!([format!("loaded 1 zones from {src}")])
+    );
+    assert_eq!(
+        cell1["inputs"],
+        json!([
+            {"source": src, "path": "/zones"},
+            {
+                "source": src,
+                "path": "/zones/*/zone/monster_level",
+                "matches": [{"path": "/zones/0/zone/monster_level", "value": 60.0}]
+            }
+        ])
+    );
+
+    // Cell 2 reuses `levels`, `scale_lvl`, `last` and `out[0]` from Cell 1, then resets with clear_vars().
+    let cell2 = KitTools::dispatch(
+        &kit,
+        "compute",
+        json!({
+            "bindings": [],
+            "script": r#"
+                let before_vars = vars();
+                let check = scale_lvl(levels[0], 1.2) + last.first_scaled - out[0].first_scaled;
+                clear_vars();
+                #{ before_vars: before_vars, check: check }
+            "#
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cell2["result"]["check"], 72);
+    assert!(
+        cell2["result"]["before_vars"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("levels"))
+    );
+
+    let cell3 = KitTools::dispatch(
+        &kit,
+        "compute",
+        json!({"bindings": [], "script": "[len(vars()), len(out), last == ()]"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cell3["result"], json!([0, 0, true]));
 }
 
 #[tokio::test]

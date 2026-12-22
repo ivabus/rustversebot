@@ -36,7 +36,7 @@ pub(crate) fn definitions() -> [ToolSpec; 4] {
         },
         ToolSpec {
             name: "get_endgame_season",
-            description: "Read season rooms, monster IDs, stats and buffs. Deadly Assault has separate normal and hard floors: agents used in normal rooms are available again on hard. For boss mechanics read the monster ID in GachaBase category=enemies. Use current or next for a fresh relative question, or an exact ID for a follow-up. Pages cover all floors and zones. Use /zones pointers on the same page for a focused read or compute.",
+            description: "Read season rooms, monster IDs, stats and buffs. Deadly Assault has separate normal and hard floors: agents used in normal rooms are available again on hard. For boss mechanics read the monster ID in GachaBase category=enemies. Use current or next for a fresh relative question, or an exact ID for a follow-up. Pages cover all floors and zones, and each fetched page is registered under `source` in `compute` (`doc`, `values`, or `bindings`).",
             parameters: detail.clone(),
         },
         ToolSpec {
@@ -420,8 +420,11 @@ impl SeasonSnapshot {
         if let std::collections::hash_map::Entry::Vacant(entry) = self.details.entry(id) {
             let rows = match mode {
                 EndgameType::DeadlyAssault => {
-                    let detail = self.client.get_boss_detail_resolved(id, None).await?;
+                    let mut detail = self.client.get_boss_detail_resolved(id, None).await?;
                     ensure!(detail.id == id, "Unexpected season ID");
+                    detail
+                        .modes
+                        .sort_by_key(|m| (m.id != detail.id, m.zone_type == 1002, m.id));
                     detail
                         .modes
                         .iter()

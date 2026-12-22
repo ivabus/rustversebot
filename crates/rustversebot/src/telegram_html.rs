@@ -93,7 +93,13 @@ impl Output {
         self.break_lines = 0;
         let item_boundary = std::mem::take(&mut self.item_boundary);
         if breaks > 0 {
-            self.style(&[]);
+            if breaks == 1
+                && let Some(quote) = style.iter().find(|e| e.close == "</blockquote>").cloned()
+            {
+                self.style(std::slice::from_ref(&quote));
+            } else {
+                self.style(&[]);
+            }
             if breaks == 1 && !item_boundary && self.units + breaks >= self.limit {
                 self.move_paragraph();
             }
@@ -179,6 +185,9 @@ pub fn chunks(question: &str, markdown: &str, limit: usize) -> Vec<String> {
                     Tag::CodeBlock(_) => Some(Entity::new("<pre>", "</pre>")),
                     Tag::Link { dest_url, .. } => link(&dest_url),
                     Tag::List(start) => {
+                        if !lists.is_empty() {
+                            out.break_lines = out.break_lines.max(1);
+                        }
                         lists.push(start);
                         None
                     }
@@ -207,7 +216,11 @@ pub fn chunks(question: &str, markdown: &str, limit: usize) -> Vec<String> {
                 match tag {
                     TagEnd::List(_) => {
                         lists.pop();
-                        out.break_lines = 2;
+                        out.break_lines = if lists.is_empty() {
+                            2
+                        } else {
+                            out.break_lines.max(1)
+                        };
                     }
                     // Loose Markdown list items end in a paragraph with a blank line.
                     TagEnd::Item => {
@@ -354,6 +367,17 @@ mod tests {
                 "<a href=\"https://example.org/\">патч 3.4 тут</a>\n\n",
                 "<b>Заголовок </b><code>v1</code><b> внутри</b>"
             )]
+        );
+    }
+
+    #[test]
+    fn nested_lists_and_multiline_quotes_keep_clean_boundaries() {
+        let markdown = "> Первая строка\n> Вторая строка\n\n1. **Мияби**:\n   - Диск 4\n   - Диск 5\n2. **Янаги**";
+        assert_eq!(
+            chunks("", markdown, MESSAGE_LIMIT),
+            [
+                "<blockquote>Первая строка\nВторая строка</blockquote>\n\n1. <b>Мияби</b>:\n• Диск 4\n• Диск 5\n2. <b>Янаги</b>"
+            ]
         );
     }
 }

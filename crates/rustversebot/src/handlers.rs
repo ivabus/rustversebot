@@ -37,44 +37,49 @@ pub async fn command_handler(
     let chat_id = msg.chat.id;
     let is_private = msg.chat.is_private();
     let is_cookie = matches!(cmd, Command::Cookie(_));
+    let keep_context_reply = matches!(cmd, Command::Prompt(_)) && msg.reply_to_message().is_some();
     let address = crate::agent::MessageAddress::from(&msg);
+    let thread = address.thread;
     if let Err(error) = state.db.observe_chat(chat_id.0, msg.chat.title()).await {
         log::warn!("Could not update the chat directory: {error:#}");
     }
 
+    let mut delete_command = true;
     let result = match cmd {
-        Command::Start => cmd_start(&bot, chat_id, &state).await,
-        Command::Register(uid) => cmd_register(&bot, msg, &uid, &state).await,
-        Command::Unregister(uid) => cmd_unregister(&bot, chat_id, &uid, &state).await,
-        Command::Status => cmd_status(&bot, chat_id, &state).await,
-        Command::Promocodes => cmd_promocodes(&bot, chat_id, &state).await,
-        Command::Next => cmd_endgame_pair(&bot, chat_id, SeasonPosition::Next, &state).await,
-        Command::Current => cmd_endgame_pair(&bot, chat_id, SeasonPosition::Current, &state).await,
+        Command::Start => cmd_start(&bot, chat_id, thread, &state).await,
+        Command::Register(uid) => cmd_register(&bot, msg, thread, &uid, &state).await,
+        Command::Unregister(uid) => cmd_unregister(&bot, chat_id, thread, &uid, &state).await,
+        Command::Status => cmd_status(&bot, chat_id, thread, &state).await,
+        Command::Promocodes => cmd_promocodes(&bot, chat_id, thread, &state).await,
+        Command::Next => {
+            cmd_endgame_pair(&bot, chat_id, thread, SeasonPosition::Next, &state).await
+        }
+        Command::Current => {
+            cmd_endgame_pair(&bot, chat_id, thread, SeasonPosition::Current, &state).await
+        }
         Command::Previous => {
-            cmd_endgame_pair(&bot, chat_id, SeasonPosition::Previous, &state).await
+            cmd_endgame_pair(&bot, chat_id, thread, SeasonPosition::Previous, &state).await
         }
-        Command::Endgame(id) => cmd_endgame(&bot, chat_id, &id, &state).await,
-        Command::BetaDiff(args) => {
-            crate::beta::command(
-                &bot,
-                (&msg).into(),
-                crate::agent_access::sender(&msg),
-                &args,
-                &state,
-                false,
-            )
-            .await
-        }
-        Command::Diff(args) => {
-            crate::beta::diff_command(
-                &bot,
-                (&msg).into(),
-                crate::agent_access::sender(&msg),
-                &args,
-                &state,
-            )
-            .await
-        }
+        Command::Endgame(id) => cmd_endgame(&bot, chat_id, thread, &id, &state).await,
+        Command::BetaDiff(args) => crate::beta::command(
+            &bot,
+            address,
+            crate::agent_access::sender(&msg),
+            &args,
+            &state,
+            false,
+        )
+        .await
+        .map(|accepted| delete_command = accepted),
+        Command::Diff(args) => crate::beta::diff_command(
+            &bot,
+            address,
+            crate::agent_access::sender(&msg),
+            &args,
+            &state,
+        )
+        .await
+        .map(|accepted| delete_command = accepted),
         Command::AiUsers(args) => {
             crate::agent_access::manage(
                 &bot,
@@ -109,7 +114,9 @@ pub async fn command_handler(
             )
             .await
         }
-        Command::Prompt(question) => crate::prompt::command(&bot, &msg, &question, &state).await,
+        Command::Prompt(question) => crate::prompt::command(&bot, &msg, &question, &state)
+            .await
+            .map(|accepted| delete_command = accepted && !keep_context_reply),
         Command::Stop => crate::agent::cancel::stop(&bot, &msg, &state).await,
         Command::Model(args) => {
             crate::agent_access::manage(
@@ -121,17 +128,21 @@ pub async fn command_handler(
             )
             .await
         }
-        Command::TopDeadly => cmd_top(&bot, chat_id, "deadly_assault", &state).await,
-        Command::TopShiyu => cmd_top(&bot, chat_id, "shiyu_defense", &state).await,
-        Command::Cookie(cookie) => cmd_cookie(&bot, msg, &cookie, &state).await,
-        Command::RefetchAll => cmd_refetch_all(&bot, msg, &state).await,
-        Command::RefetchUid(uid) => cmd_refetch_uid(&bot, msg, &uid, &state).await,
-        Command::Da(uid) => cmd_detail_command(&bot, chat_id, "da", Some(&uid), &state).await,
-        Command::Shiyu(uid) => cmd_detail_command(&bot, chat_id, "sd", Some(&uid), &state).await,
-        Command::Uids => cmd_uids(&bot, chat_id, &state).await,
+        Command::TopDeadly => cmd_top(&bot, chat_id, thread, "deadly_assault", &state).await,
+        Command::TopShiyu => cmd_top(&bot, chat_id, thread, "shiyu_defense", &state).await,
+        Command::Cookie(cookie) => cmd_cookie(&bot, msg, thread, &cookie, &state).await,
+        Command::RefetchAll => cmd_refetch_all(&bot, msg, thread, &state).await,
+        Command::RefetchUid(uid) => cmd_refetch_uid(&bot, msg, thread, &uid, &state).await,
+        Command::Da(uid) => {
+            cmd_detail_command(&bot, chat_id, thread, "da", Some(&uid), &state).await
+        }
+        Command::Shiyu(uid) => {
+            cmd_detail_command(&bot, chat_id, thread, "sd", Some(&uid), &state).await
+        }
+        Command::Uids => cmd_uids(&bot, chat_id, thread, &state).await,
     };
 
-    if is_cookie {
+    if is_cookie && !is_private {
         let _ = bot
             .delete_message(chat_id, address.message_id)
             .traced()
@@ -139,7 +150,7 @@ pub async fn command_handler(
     }
     result?;
 
-    if !is_cookie && !is_private && !state.prompts.needs_question(address) {
+    if delete_command && !is_cookie && !is_private && !state.prompts.needs_question(address) {
         let _ = bot
             .delete_message(chat_id, address.message_id)
             .traced()
@@ -181,13 +192,9 @@ pub async fn missing_endgame_command_handler(
     msg: Message,
     state: Arc<BotState>,
 ) -> anyhow::Result<()> {
-    let rendered = state.templates.render("endgame_choose_mode", &())?;
-    let parse_mode = rendered
-        .parse_mode()
-        .ok_or_else(|| anyhow::anyhow!("endgame mode template must use HTML"))?;
     let keyboard = InlineKeyboardMarkup::new(vec![
         vec![InlineKeyboardButton::callback(
-            "Shiyu Defence",
+            "Shiyu Defense",
             "endgame:mode:sd",
         )],
         vec![InlineKeyboardButton::callback(
@@ -195,10 +202,14 @@ pub async fn missing_endgame_command_handler(
             "endgame:mode:da",
         )],
     ]);
-    bot.send_message(msg.chat.id, rendered.text)
-        .parse_mode(parse_mode)
-        .reply_markup(keyboard)
-        .traced()
+    BotTemplateSender::new(&bot, &state.templates)
+        .send_message_with_keyboard(
+            msg.chat.id,
+            crate::agent::topic(&msg),
+            "endgame_choose_mode",
+            &(),
+            keyboard,
+        )
         .await?;
     if !msg.chat.is_private() {
         let _ = bot.delete_message(msg.chat.id, msg.id).traced().await;
@@ -225,7 +236,7 @@ pub async fn missing_detail_command_handler(
     let Some(kind) = missing_detail_kind(msg.text(), me.username()) else {
         return Ok(());
     };
-    send_uid_choice(&bot, msg.chat.id, kind, &state).await?;
+    send_uid_choice(&bot, msg.chat.id, crate::agent::topic(&msg), kind, &state).await?;
     if !msg.chat.is_private() {
         let _ = bot.delete_message(msg.chat.id, msg.id).traced().await;
     }
@@ -277,6 +288,7 @@ pub async fn callback_handler(
         return Ok(());
     };
     let chat_id = message.chat().id;
+    let thread = message.regular_message().and_then(crate::agent::topic);
     if state.db.get_user(chat_id.0, uid).await?.is_none() {
         bot.answer_callback_query(query.id)
             .text("Этот UID больше не зарегистрирован в чате")
@@ -286,29 +298,56 @@ pub async fn callback_handler(
         return Ok(());
     }
     bot.answer_callback_query(query.id).traced().await?;
-    send_detail(&bot, chat_id, kind, uid, &state).await
+    send_detail(&bot, chat_id, thread, kind, uid, &state).await
 }
 
-async fn cmd_start(bot: &Bot, chat_id: ChatId, state: &BotState) -> anyhow::Result<()> {
+fn is_valid_uid(uid: &str) -> bool {
+    (6..=12).contains(&uid.len()) && uid.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn display_bad_uid(uid: &str) -> String {
+    let mut chars = uid.chars();
+    let head: String = chars.by_ref().take(64).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+async fn cmd_start(
+    bot: &Bot,
+    chat_id: ChatId,
+    thread: Option<teloxide::types::ThreadId>,
+    state: &BotState,
+) -> anyhow::Result<()> {
     BotTemplateSender::new(bot, &state.templates)
-        .send_message(chat_id, "welcome", &())
+        .send_to_thread(chat_id, thread, "welcome", &())
         .await?;
     Ok(())
 }
 
-async fn cmd_promocodes(bot: &Bot, chat_id: ChatId, state: &BotState) -> anyhow::Result<()> {
+async fn cmd_promocodes(
+    bot: &Bot,
+    chat_id: ChatId,
+    thread: Option<teloxide::types::ThreadId>,
+    state: &BotState,
+) -> anyhow::Result<()> {
     let sender = BotTemplateSender::new(bot, &state.templates);
     match crate::promocodes::fetch(&state.http).await {
         Ok(list) => {
             for page in list.messages(&state.templates)? {
-                sender.send_rendered_message(chat_id, page).await?;
+                sender
+                    .send_rendered_to_thread(chat_id, thread, page)
+                    .await?;
             }
         }
         Err(error) => {
             log::warn!("Could not fetch promo codes: {error:#}");
             sender
-                .send_message(
+                .send_to_thread(
                     chat_id,
+                    thread,
                     "promocodes",
                     &serde_json::json!({"unavailable": true}),
                 )
@@ -318,18 +357,25 @@ async fn cmd_promocodes(bot: &Bot, chat_id: ChatId, state: &BotState) -> anyhow:
     Ok(())
 }
 
-async fn cmd_register(bot: &Bot, msg: Message, uid: &str, state: &BotState) -> anyhow::Result<()> {
+async fn cmd_register(
+    bot: &Bot,
+    msg: Message,
+    thread: Option<teloxide::types::ThreadId>,
+    uid: &str,
+    state: &BotState,
+) -> anyhow::Result<()> {
     let chat_id = msg.chat.id;
     let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
     let uid = uid.trim();
 
-    // Validate UID format (should be digits, preferably starting with 15 for EU)
-    if uid.is_empty() || !uid.chars().all(|c| c.is_ascii_digit()) {
+    if !is_valid_uid(uid) {
+        let shown = display_bad_uid(uid);
         BotTemplateSender::new(bot, &state.templates)
-            .send_message(
+            .send_to_thread(
                 chat_id,
+                thread,
                 "register_invalid",
-                &serde_json::json!({ "uid": uid }),
+                &serde_json::json!({ "uid": shown }),
             )
             .await?;
         return Ok(());
@@ -337,8 +383,9 @@ async fn cmd_register(bot: &Bot, msg: Message, uid: &str, state: &BotState) -> a
 
     if state.db.get_user(chat_id.0, uid).await?.is_some() {
         BotTemplateSender::new(bot, &state.templates)
-            .send_message(
+            .send_to_thread(
                 chat_id,
+                thread,
                 "register_already",
                 &serde_json::json!({ "uid": uid }),
             )
@@ -357,8 +404,9 @@ async fn cmd_register(bot: &Bot, msg: Message, uid: &str, state: &BotState) -> a
 
             let display_name = nickname.as_deref().unwrap_or(uid);
             BotTemplateSender::new(bot, &state.templates)
-                .send_message(
+                .send_to_thread(
                     chat_id,
+                    thread,
                     "register_success",
                     &serde_json::json!({ "uid": uid, "display_name": display_name }),
                 )
@@ -366,13 +414,14 @@ async fn cmd_register(bot: &Bot, msg: Message, uid: &str, state: &BotState) -> a
         }
         Err(VerificationError::MissingCookie) => {
             BotTemplateSender::new(bot, &state.templates)
-                .send_message(chat_id, "no_cookie", &())
+                .send_to_thread(chat_id, thread, "no_cookie", &())
                 .await?;
         }
         Err(VerificationError::DataNotPublic) => {
             BotTemplateSender::new(bot, &state.templates)
-                .send_message(
+                .send_to_thread(
                     chat_id,
+                    thread,
                     "register_not_public",
                     &serde_json::json!({ "uid": uid }),
                 )
@@ -380,8 +429,9 @@ async fn cmd_register(bot: &Bot, msg: Message, uid: &str, state: &BotState) -> a
         }
         Err(VerificationError::Other(e)) => {
             BotTemplateSender::new(bot, &state.templates)
-                .send_message(
+                .send_to_thread(
                     chat_id,
+                    thread,
                     "register_error",
                     &serde_json::json!({ "uid": uid, "error": state.templates.hoyolab_error(e)? }),
                 )
@@ -395,26 +445,30 @@ async fn cmd_register(bot: &Bot, msg: Message, uid: &str, state: &BotState) -> a
 async fn cmd_unregister(
     bot: &Bot,
     chat_id: ChatId,
+    thread: Option<teloxide::types::ThreadId>,
     uid: &str,
     state: &BotState,
 ) -> anyhow::Result<()> {
     let uid = uid.trim();
+    let shown = display_bad_uid(uid);
     match state.db.remove_user(chat_id.0, uid).await? {
         true => {
             BotTemplateSender::new(bot, &state.templates)
-                .send_message(
+                .send_to_thread(
                     chat_id,
+                    thread,
                     "unregister_success",
-                    &serde_json::json!({ "uid": uid }),
+                    &serde_json::json!({ "uid": shown }),
                 )
                 .await?;
         }
         false => {
             BotTemplateSender::new(bot, &state.templates)
-                .send_message(
+                .send_to_thread(
                     chat_id,
+                    thread,
                     "unregister_not_found",
-                    &serde_json::json!({ "uid": uid }),
+                    &serde_json::json!({ "uid": shown }),
                 )
                 .await?;
         }
@@ -427,6 +481,7 @@ async fn cmd_unregister(
 async fn cmd_top(
     bot: &Bot,
     chat_id: ChatId,
+    thread: Option<teloxide::types::ThreadId>,
     endgame_type: &str,
     state: &BotState,
 ) -> anyhow::Result<()> {
@@ -434,11 +489,11 @@ async fn cmd_top(
         build_top_image_and_caption(state, chat_id.0, endgame_type, "manual", None).await?;
     if png.is_empty() {
         BotTemplateSender::new(bot, &state.templates)
-            .send_rendered_message(chat_id, caption)
+            .send_rendered_to_thread(chat_id, thread, caption)
             .await?;
     } else {
         BotTemplateSender::new(bot, &state.templates)
-            .send_photo_with_rendered(chat_id, InputFile::memory(png), caption)
+            .send_photo_with_rendered_to_thread(chat_id, thread, InputFile::memory(png), caption)
             .await?;
     }
     Ok(())
@@ -446,13 +501,19 @@ async fn cmd_top(
 
 // ── /cookie <new_cookie> (admin only) ──
 
-async fn cmd_cookie(bot: &Bot, msg: Message, cookie: &str, state: &BotState) -> anyhow::Result<()> {
+async fn cmd_cookie(
+    bot: &Bot,
+    msg: Message,
+    thread: Option<teloxide::types::ThreadId>,
+    cookie: &str,
+    state: &BotState,
+) -> anyhow::Result<()> {
     let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
     let chat_id = msg.chat.id;
 
     if user_id != state.admin_id {
         BotTemplateSender::new(bot, &state.templates)
-            .send_message(chat_id, "not_admin", &())
+            .send_to_thread(chat_id, thread, "not_admin", &())
             .await?;
         return Ok(());
     }
@@ -482,8 +543,9 @@ async fn cmd_cookie(bot: &Bot, msg: Message, cookie: &str, state: &BotState) -> 
                 };
 
                 BotTemplateSender::new(bot, &state.templates)
-                    .send_message(
+                    .send_to_thread(
                         chat_id,
+                        thread,
                         "cookie_updated",
                         &serde_json::json!({ "status": status }),
                     )
@@ -491,8 +553,9 @@ async fn cmd_cookie(bot: &Bot, msg: Message, cookie: &str, state: &BotState) -> 
             }
             Err(e) => {
                 BotTemplateSender::new(bot, &state.templates)
-                    .send_message(
+                    .send_to_thread(
                         chat_id,
+                        thread,
                         "cookie_invalid",
                         &serde_json::json!({ "error": state.templates.hoyolab_error(e)? }),
                     )
@@ -501,8 +564,9 @@ async fn cmd_cookie(bot: &Bot, msg: Message, cookie: &str, state: &BotState) -> 
         },
         Err(e) => {
             BotTemplateSender::new(bot, &state.templates)
-                .send_message(
+                .send_to_thread(
                     chat_id,
+                    thread,
                     "cookie_invalid",
                     &serde_json::json!({ "error": state.templates.hoyolab_error(e)? }),
                 )
@@ -515,25 +579,30 @@ async fn cmd_cookie(bot: &Bot, msg: Message, cookie: &str, state: &BotState) -> 
 
 // ── /refetch_all, /refetch <uid> (admin only) ──
 
-async fn cmd_refetch_all(bot: &Bot, msg: Message, state: &BotState) -> anyhow::Result<()> {
+async fn cmd_refetch_all(
+    bot: &Bot,
+    msg: Message,
+    thread: Option<teloxide::types::ThreadId>,
+    state: &BotState,
+) -> anyhow::Result<()> {
     let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
     let chat_id = msg.chat.id;
 
     if user_id != state.admin_id {
         BotTemplateSender::new(bot, &state.templates)
-            .send_message(chat_id, "not_admin", &())
+            .send_to_thread(chat_id, thread, "not_admin", &())
             .await?;
         return Ok(());
     }
 
     BotTemplateSender::new(bot, &state.templates)
-        .send_message(chat_id, "refetch_all_start", &())
+        .send_to_thread(chat_id, thread, "refetch_all_start", &())
         .await?;
 
     let users = state.db.get_all_users().await?;
     if users.is_empty() {
         BotTemplateSender::new(bot, &state.templates)
-            .send_message(chat_id, "refetch_all_empty", &())
+            .send_to_thread(chat_id, thread, "refetch_all_empty", &())
             .await?;
         return Ok(());
     }
@@ -542,7 +611,7 @@ async fn cmd_refetch_all(bot: &Bot, msg: Message, state: &BotState) -> anyhow::R
         Some(c) => c,
         None => {
             BotTemplateSender::new(bot, &state.templates)
-                .send_message(chat_id, "no_cookie", &())
+                .send_to_thread(chat_id, thread, "no_cookie", &())
                 .await?;
             return Ok(());
         }
@@ -555,8 +624,9 @@ async fn cmd_refetch_all(bot: &Bot, msg: Message, state: &BotState) -> anyhow::R
                 .map(|error| state.templates.hoyolab_error(error))
                 .transpose()?;
             BotTemplateSender::new(bot, &state.templates)
-                .send_message(
+                .send_to_thread(
                     chat_id,
+                    thread,
                     "refetch_all_result",
                     &serde_json::json!({
                         "complete": summary.complete,
@@ -571,8 +641,9 @@ async fn cmd_refetch_all(bot: &Bot, msg: Message, state: &BotState) -> anyhow::R
         }
         Err(e) => {
             BotTemplateSender::new(bot, &state.templates)
-                .send_message(
+                .send_to_thread(
                     chat_id,
+                    thread,
                     "refetch_all_error",
                     &serde_json::json!({ "error": state.templates.hoyolab_error(e)? }),
                 )
@@ -586,6 +657,7 @@ async fn cmd_refetch_all(bot: &Bot, msg: Message, state: &BotState) -> anyhow::R
 async fn cmd_refetch_uid(
     bot: &Bot,
     msg: Message,
+    thread: Option<teloxide::types::ThreadId>,
     uid: &str,
     state: &BotState,
 ) -> anyhow::Result<()> {
@@ -594,22 +666,29 @@ async fn cmd_refetch_uid(
 
     if user_id != state.admin_id {
         BotTemplateSender::new(bot, &state.templates)
-            .send_message(chat_id, "not_admin", &())
+            .send_to_thread(chat_id, thread, "not_admin", &())
             .await?;
         return Ok(());
     }
 
     let uid = uid.trim();
-    if uid.is_empty() || !uid.chars().all(|c| c.is_ascii_digit()) {
+    if !is_valid_uid(uid) {
+        let shown = display_bad_uid(uid);
         BotTemplateSender::new(bot, &state.templates)
-            .send_message(chat_id, "invalid_uid", &serde_json::json!({ "uid": uid }))
+            .send_to_thread(
+                chat_id,
+                thread,
+                "invalid_uid",
+                &serde_json::json!({ "uid": shown }),
+            )
             .await?;
         return Ok(());
     }
 
     BotTemplateSender::new(bot, &state.templates)
-        .send_message(
+        .send_to_thread(
             chat_id,
+            thread,
             "refetch_uid_start",
             &serde_json::json!({ "uid": uid }),
         )
@@ -619,7 +698,7 @@ async fn cmd_refetch_uid(
         Some(c) => c,
         None => {
             BotTemplateSender::new(bot, &state.templates)
-                .send_message(chat_id, "no_cookie", &())
+                .send_to_thread(chat_id, thread, "no_cookie", &())
                 .await?;
             return Ok(());
         }
@@ -648,7 +727,7 @@ async fn cmd_refetch_uid(
         ),
     };
     BotTemplateSender::new(bot, &state.templates)
-        .send_message(chat_id, template, &data)
+        .send_to_thread(chat_id, thread, template, &data)
         .await?;
 
     Ok(())
@@ -659,36 +738,38 @@ async fn cmd_refetch_uid(
 async fn cmd_detail_command(
     bot: &Bot,
     chat_id: ChatId,
+    thread: Option<teloxide::types::ThreadId>,
     kind: &str,
     input: Option<&str>,
     state: &BotState,
 ) -> anyhow::Result<()> {
     let Some(input) = input.filter(|value| !value.trim().is_empty()) else {
-        return send_uid_choice(bot, chat_id, kind, state).await;
+        return send_uid_choice(bot, chat_id, thread, kind, state).await;
     };
 
     let uid = match resolve_uid(state, chat_id, input).await? {
         Ok(uid) => uid,
         Err(rendered) => {
             BotTemplateSender::new(bot, &state.templates)
-                .send_rendered_message(chat_id, rendered)
+                .send_rendered_to_thread(chat_id, thread, rendered)
                 .await?;
             return Ok(());
         }
     };
-    send_detail(bot, chat_id, kind, &uid, state).await
+    send_detail(bot, chat_id, thread, kind, &uid, state).await
 }
 
 async fn send_detail(
     bot: &Bot,
     chat_id: ChatId,
+    thread: Option<teloxide::types::ThreadId>,
     kind: &str,
     uid: &str,
     state: &BotState,
 ) -> anyhow::Result<()> {
     match kind {
-        "da" => send_da(bot, chat_id, uid, state).await,
-        "sd" => send_shiyu(bot, chat_id, uid, state).await,
+        "da" => send_da(bot, chat_id, thread, uid, state).await,
+        "sd" => send_shiyu(bot, chat_id, thread, uid, state).await,
         _ => anyhow::bail!("unknown detail kind"),
     }
 }
@@ -725,7 +806,7 @@ async fn cached_card<T: serde::de::DeserializeOwned>(
 async fn live_card<T>(
     bot: &Bot,
     state: &BotState,
-    chat_id: ChatId,
+    (chat_id, thread): (ChatId, Option<teloxide::types::ThreadId>),
     uid: &str,
     command: &str,
     fetch: impl AsyncFnOnce(
@@ -735,13 +816,17 @@ async fn live_card<T>(
 ) -> anyhow::Result<Option<Card<T>>> {
     let sender = BotTemplateSender::new(bot, &state.templates);
     let Some(cookie) = state.db.get_cookie().await? else {
-        sender.send_message(chat_id, "no_cookie", &()).await?;
+        sender
+            .send_to_thread(chat_id, thread, "no_cookie", &())
+            .await?;
         return Ok(None);
     };
     let result = match rustverse::client::zzz::ZZZClient::from_cookie_string(&cookie) {
         Ok(client) => {
-            log::info!("Cache miss: /{command} {uid}");
-            notify_cache_miss(bot, command, uid, state).await;
+            if rustverse::client::server::detect_server(uid).is_some() {
+                log::info!("Cache miss: /{command} {uid}");
+                notify_cache_miss(bot, command, uid, state).await;
+            }
             fetch(&client).await
         }
         Err(error) => Err(error),
@@ -762,12 +847,20 @@ async fn live_card<T>(
             serde_json::json!({ "error": state.templates.hoyolab_error(error)? }),
         ),
     };
-    sender.send_message(chat_id, template, &context).await?;
+    sender
+        .send_to_thread(chat_id, thread, template, &context)
+        .await?;
     Ok(None)
 }
 
 #[tracing::instrument(target = "rustverse::bot", name = "card.deadly_assault", skip_all, err, fields(cache.hit = tracing::field::Empty))]
-async fn send_da(bot: &Bot, chat_id: ChatId, uid: &str, state: &BotState) -> anyhow::Result<()> {
+async fn send_da(
+    bot: &Bot,
+    chat_id: ChatId,
+    thread: Option<teloxide::types::ThreadId>,
+    uid: &str,
+    state: &BotState,
+) -> anyhow::Result<()> {
     let card = match cached_card(
         &state.db,
         uid,
@@ -781,7 +874,7 @@ async fn send_da(bot: &Bot, chat_id: ChatId, uid: &str, state: &BotState) -> any
             let Some(card) = live_card(
                 bot,
                 state,
-                chat_id,
+                (chat_id, thread),
                 uid,
                 "da",
                 async |client| client.get_deadly_assault(uid, None, "1").await,
@@ -800,6 +893,7 @@ async fn send_da(bot: &Bot, chat_id: ChatId, uid: &str, state: &BotState) -> any
         bot,
         state,
         chat_id,
+        thread,
         InputFile::memory(png),
         DetailCaption {
             uid,
@@ -822,14 +916,20 @@ async fn cached_shiyu(
 }
 
 #[tracing::instrument(target = "rustverse::bot", name = "card.shiyu", skip_all, err, fields(cache.hit = tracing::field::Empty))]
-async fn send_shiyu(bot: &Bot, chat_id: ChatId, uid: &str, state: &BotState) -> anyhow::Result<()> {
+async fn send_shiyu(
+    bot: &Bot,
+    chat_id: ChatId,
+    thread: Option<teloxide::types::ThreadId>,
+    uid: &str,
+    state: &BotState,
+) -> anyhow::Result<()> {
     let card = match cached_shiyu(&state.db, uid).await? {
         Some(card) => card,
         None => {
             let Some(card) = live_card(
                 bot,
                 state,
-                chat_id,
+                (chat_id, thread),
                 uid,
                 "shiyu",
                 async |client| client.get_shiyu_defense(uid, None, "1").await,
@@ -855,6 +955,7 @@ async fn send_shiyu(bot: &Bot, chat_id: ChatId, uid: &str, state: &BotState) -> 
         bot,
         state,
         chat_id,
+        thread,
         InputFile::memory(png),
         DetailCaption {
             uid,
@@ -906,13 +1007,14 @@ fn uid_choice_keyboard(
 async fn send_uid_choice(
     bot: &Bot,
     chat_id: ChatId,
+    thread: Option<teloxide::types::ThreadId>,
     kind: &str,
     state: &BotState,
 ) -> anyhow::Result<()> {
     let users = state.db.get_users_by_chat(chat_id.0).await?;
     if users.is_empty() {
         BotTemplateSender::new(bot, &state.templates)
-            .send_message(chat_id, "uids_empty", &())
+            .send_to_thread(chat_id, thread, "uids_empty", &())
             .await?;
         return Ok(());
     }
@@ -924,7 +1026,7 @@ async fn send_uid_choice(
     BotTemplateSender::new(bot, &state.templates)
         .send_message_with_keyboard(
             chat_id,
-            None,
+            thread,
             "choose_uid",
             &serde_json::json!({ "event": event }),
             uid_choice_keyboard(&users, kind)?,
@@ -940,7 +1042,11 @@ fn history_url(
     endgame_type: &str,
 ) -> Result<url::Url, url::ParseError> {
     let mut url = url::Url::parse(base)?;
-    url.set_path("/");
+    if url.path().is_empty() {
+        url.set_path("/");
+    }
+    url.set_query(None);
+    url.set_fragment(None);
     if chat_id.0 < 0 {
         url.query_pairs_mut()
             .append_pair("chat", &chat_id.0.to_string());
@@ -962,6 +1068,7 @@ async fn send_detail_photo(
     bot: &Bot,
     state: &BotState,
     chat_id: ChatId,
+    thread: Option<teloxide::types::ThreadId>,
     photo: InputFile,
     caption: DetailCaption<'_>,
 ) -> anyhow::Result<()> {
@@ -979,11 +1086,11 @@ async fn send_detail_photo(
             url,
         )]]);
         sender
-            .send_photo_with_keyboard(chat_id, photo, "detail_caption", &data, keyboard)
+            .send_photo_with_keyboard(chat_id, thread, photo, "detail_caption", &data, keyboard)
             .await?;
     } else {
         sender
-            .send_photo(chat_id, photo, "detail_caption", &data)
+            .send_photo(chat_id, thread, photo, "detail_caption", &data)
             .await?;
     }
     Ok(())
@@ -1039,12 +1146,17 @@ fn format_season_comparison(
     Some(parts.join(", "))
 }
 
-async fn cmd_uids(bot: &Bot, chat_id: ChatId, state: &BotState) -> anyhow::Result<()> {
+async fn cmd_uids(
+    bot: &Bot,
+    chat_id: ChatId,
+    thread: Option<teloxide::types::ThreadId>,
+    state: &BotState,
+) -> anyhow::Result<()> {
     let users = state.db.get_users_by_chat(chat_id.0).await?;
 
     if users.is_empty() {
         BotTemplateSender::new(bot, &state.templates)
-            .send_message(chat_id, "uids_empty", &())
+            .send_to_thread(chat_id, thread, "uids_empty", &())
             .await?;
         return Ok(());
     }
@@ -1060,7 +1172,12 @@ async fn cmd_uids(bot: &Bot, chat_id: ChatId, state: &BotState) -> anyhow::Resul
         .collect();
 
     BotTemplateSender::new(bot, &state.templates)
-        .send_message(chat_id, "uids_list", &serde_json::json!({ "users": uids }))
+        .send_to_thread(
+            chat_id,
+            thread,
+            "uids_list",
+            &serde_json::json!({ "users": uids }),
+        )
         .await?;
 
     Ok(())
@@ -1117,17 +1234,20 @@ async fn resolve_uid(
 ) -> anyhow::Result<Result<String, RenderedTemplate>> {
     let input = input.trim();
 
-    if !input.is_empty() && input.chars().all(|c| c.is_ascii_digit()) {
+    if is_valid_uid(input) {
         return Ok(Ok(input.to_string()));
     }
 
-    if let Some(uid) = state.db.find_uid_by_nickname(chat_id.0, input).await? {
+    if !input.chars().all(|c| c.is_ascii_digit())
+        && let Some(uid) = state.db.find_uid_by_nickname(chat_id.0, input).await?
+    {
         return Ok(Ok(uid));
     }
 
+    let shown = display_bad_uid(input);
     Ok(Err(state
         .templates
-        .render("invalid_uid", &serde_json::json!({ "uid": input }))
+        .render("invalid_uid", &serde_json::json!({ "uid": shown }))
         .unwrap_or_else(RenderedTemplate::error)))
 }
 
@@ -1393,6 +1513,14 @@ mod tests {
             group.query(),
             Some("chat=-44&uid=150000001&kind=deadly_assault")
         );
+        let subpath = history_url(
+            "https://example.invalid/zzz",
+            ChatId(-44),
+            "150000001",
+            "deadly_assault",
+        )
+        .unwrap();
+        assert_eq!(subpath.path(), "/zzz");
     }
 
     #[tokio::test]

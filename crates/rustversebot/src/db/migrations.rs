@@ -3,12 +3,15 @@ use anyhow::{Context, bail};
 use libsql::params;
 use uuid::Uuid;
 
-pub(super) const SCHEMA_VERSION: i64 = 21;
+pub(super) const SCHEMA_VERSION: i64 = 22;
 
 impl Db {
     pub(super) async fn migrate(&self) -> anyhow::Result<()> {
         let conn = self.connection.lock().await;
-        let tx = conn.transaction().await.context("starting migration")?;
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await
+            .context("starting migration")?;
         let mut rows = tx.query("PRAGMA user_version", ()).await?;
         let version = rows.next().await?.map_or(Ok(0), |row| row.get(0))?;
         drop(rows);
@@ -262,12 +265,21 @@ impl Db {
                     (),
                 )
                 .await?;
+            let mut root_rows = Vec::new();
             while let Some(root) = roots.next().await? {
+                root_rows.push((
+                    root.get::<i64>(0)?,
+                    root.get::<Option<i32>>(1)?,
+                    root.get::<i32>(2)?,
+                ));
+            }
+            drop(roots);
+            for (chat_id, topic_id, root_id) in root_rows {
                 tx.execute("WITH RECURSIVE branch(id) AS (SELECT ?3 UNION ALL
                     SELECT p.message_id FROM prompt_turns p JOIN branch ON p.parent_id=branch.id
                     WHERE p.chat_id=?1 AND p.topic_id IS ?2)
                     UPDATE prompt_turns SET session_id=?4 WHERE chat_id=?1 AND topic_id IS ?2 AND message_id IN branch",
-                    params![root.get::<i64>(0)?, root.get::<Option<i32>>(1)?, root.get::<i32>(2)?, Uuid::new_v4().to_string()]).await?;
+                    params![chat_id, topic_id, root_id, Uuid::new_v4().to_string()]).await?;
             }
             tx.execute_batch("PRAGMA user_version=16;").await?;
         }
@@ -300,6 +312,32 @@ impl Db {
             )
             .await
             .context("applying migration 21")?;
+        }
+        if version < 22 {
+            let mut rows = tx
+                .query(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                     WHERE type='table' AND name='endgame_results')",
+                    (),
+                )
+                .await?;
+            let has_results: i64 = rows.next().await?.map_or(Ok(0), |row| row.get(0))?;
+            drop(rows);
+            if has_results != 0 {
+                tx.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_results_fetched_at
+                        ON endgame_results(fetched_at);
+                     CREATE INDEX IF NOT EXISTS idx_results_uid_id
+                        ON endgame_results(uid, id DESC);
+                     CREATE INDEX IF NOT EXISTS idx_results_uid_type_id
+                        ON endgame_results(uid, endgame_type, id DESC);",
+                )
+                .await
+                .context("indexing endgame_results in migration 22")?;
+            }
+            tx.execute_batch("PRAGMA user_version=22;")
+                .await
+                .context("applying migration 22")?;
         }
         tx.commit().await.context("committing migrations")?;
         Ok(())

@@ -180,10 +180,16 @@ impl ZZZClient {
     /// Create a client from a raw Cookie header string.
     /// The string should contain `ltoken_v2=...; ltuid_v2=...; ltmid_v2=...`.
     pub fn from_cookie_string(cookie_header: &str) -> Result<Self, HoyoverseError> {
+        let cookie_header = cookie_header.trim();
+        let cookie_header = cookie_header
+            .get(..7)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("cookie:"))
+            .map_or(cookie_header, |_| cookie_header[7..].trim());
         fn extract(cookie: &str, key: &str) -> Result<String, HoyoverseError> {
             cookie
                 .split(';')
                 .filter_map(|s| s.trim().split_once('='))
+                .map(|(name, value)| (name.trim(), value.trim()))
                 .find(|(name, value)| *name == key && !value.is_empty())
                 .map(|(_, value)| value.to_owned())
                 .ok_or(HoyoverseError::InvalidCookie)
@@ -319,7 +325,8 @@ impl ZZZClient {
 
         if let Some(inner) = data
             .get("hadal_info_v2")
-            .or_else(|| data.get("hadal_info_v1"))
+            .filter(|v| !v.is_null())
+            .or_else(|| data.get("hadal_info_v1").filter(|v| !v.is_null()))
         {
             decode_json(serde_json::from_value(inner.clone()))
         } else {

@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 use crate::{
     catalog::{self, Category, Index},
     change_groups::Groups,
-    compute::Calculation,
+    compute::{Calculation, NotebookSession},
     gachabase::{Comparison, Snapshots, Timeline, TimelineQuery},
 };
 
@@ -70,7 +70,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "get_gachabase_entry",
-            description: "Read by ID. For enemies, null selector gives combat and codex descriptions. /enemy_variants contains variant affinities. For agents, @team summarizes Core Passive and Additional Ability; follow a path for exact conditions. Null returns compact pages, empty lists fields, a JSON pointer reads a field, @raw reads the full record. Name/ID or text:<phrase> finds paths. Agent levels default to skill 12 and max core. Use source and JSON pointers for compute.",
+            description: "Read by ID. For enemies, null selector gives combat and codex descriptions. /enemy_variants contains variant affinities. For agents, @team summarizes Core Passive and Additional Ability; follow a path for exact conditions. Null returns compact pages, empty lists fields, a JSON pointer reads a field, @raw reads the full record. Name/ID or text:<phrase> finds paths. Agent levels default to skill 12 and max core. Also registers the full entry snapshot under `source` for `compute` (`doc`, `values`, or `bindings`).",
             parameters: json!({"type":"object","additionalProperties":false,"properties":{
                 "category":category,"id":{"type":"integer","minimum":1},"language":language,
                 "version":version,"selector":{"type":["string","null"]},"offset":offset,
@@ -79,8 +79,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "compute",
-            description: "Run Rhai on this run's completed tool calls and optional numeric bindings. calls is a read-only array in completion order. Each call has name, args and result (including errors and prior compute results). Pass bindings: [] to use calls alone. Example after a season batch: calls[-1].result.results[0].season_id. Filter calls by name and args when reading several. Iterate JSON arrays by value and objects by key. obj.keys() lists keys; obj[key] reads a field. Local fn and array.push(value) are available. JSON integers retain integer arithmetic; multiply by 1.0 before fractional division. Each explicit binding reads an exact source and JSON pointer, with * segments to collect numbers across nested arrays (index order) and objects (key order), e.g. /rows/*/stats/*/value. Wildcard inputs include concrete paths and values in matches. For a GachaBase fragment, append the path inside its value to result.path (e.g. /base_stats/6/value). Bindings address the source document, so omit the response wrapper /result/value. Use its name or x0, x1, ... by position; bound numbers are floats. Return a finite number or a flat array of up to 64 numbers.",
-            parameters: json!({"type":"object","additionalProperties":false,"properties":{"script":{"type":"string","description":"Rhai expression or short script, up to 2048 bytes."},"bindings":{"type":"array","maxItems":12,"items":{"anyOf":[named,reference]}}},"required":["script","bindings"]}),
+            description: "Run a stateful Rhai notebook cell over this run's tool calls, loaded sources, and optional numeric bindings. Full Rhai standard library is available: closures (map, filter, reduce, sort), math (floor, ceil, round, sqrt, pow, to_float, to_int), ranges (`(1..=12).to_array()`), string/array/map methods, sum(arr), mean(arr), and print(...) (captured in stdout). Top-level `let` variables, named bindings, and `fn` definitions persist across `compute` cells in this run; `last` holds the previous cell's output, `out` lists all prior cell outputs, `vars()` lists saved variables, and `clear_vars()` resets cell state. `calls` is a read-only array of completed tool calls (`name`, `args`, `result`); `sources()` lists loaded source keys; `doc(source)` or `doc(source, '/pointer')` opens a zero-copy JsonView (supports `in`, `.keys()`, `.values()`, `.pointer('/sub')`, indexing and iteration); `values(source, '/rows/*/val')` collects numbers across `*` wildcards and records provenance in `inputs`. Explicit `bindings` (`[]` when unused) also bind floats by `name` (persisted) or `x0`, `x1`, ... (per-cell), addressing the source document without `/result/value`. Return a finite number, string, boolean, array, or labeled object map `#{ key: value }`.",
+            parameters: json!({"type":"object","additionalProperties":false,"properties":{"script":{"type":"string","description":"Rhai notebook cell (expression or statements), up to 2048 bytes."},"bindings":{"type":"array","maxItems":12,"items":{"anyOf":[named,reference]}}},"required":["script","bindings"]}),
         },
     ]
 }
@@ -172,6 +172,7 @@ pub(crate) struct KitTools {
     indexes: HashMap<(Category, Language, String), Index>,
     sources: HashMap<String, Value>,
     calls: Vec<Arc<Value>>,
+    notebook: NotebookSession,
     report_changes: HashMap<(u64, Language, String), Groups>,
     seasons: Option<crate::seasons::SeasonTools>,
     pinned_season_version: Option<String>,
@@ -187,6 +188,7 @@ impl KitTools {
             indexes: HashMap::new(),
             sources: HashMap::new(),
             calls: Vec::new(),
+            notebook: Default::default(),
             seasons: None,
             pinned_season_version: None,
             pinned: None,
@@ -317,11 +319,14 @@ impl KitTools {
             return Ok(result);
         }
         let calculation: Calculation = serde_json::from_value(args)?;
-        let kit = shared.lock().await;
+        let mut guard = shared.lock().await;
+        let kit = &mut *guard;
         let prepared = calculation.prepare(&kit.sources)?;
         let calls = kit.calls.clone();
-        drop(kit);
-        tokio::task::spawn_blocking(move || prepared.run(calls)).await?
+        let rx = kit.notebook.enqueue(&kit.sources, prepared, calls)?;
+        drop(guard);
+        rx.await
+            .map_err(|_| anyhow::anyhow!("Rhai notebook worker exited before replying"))?
     }
 
     async fn timeline(&mut self) -> Result<&Timeline> {
@@ -406,16 +411,17 @@ impl KitTools {
                     .context("No beta revisions")?,
             );
         }
+        let explicit = version.is_some() || self.pinned_season_version.is_some();
         let requested = version
             .as_ref()
             .or(self.pinned_season_version.as_ref())
             .or(self.pinned.as_ref());
-        let (resolved, snapshot) = self
-            .seasons
-            .as_mut()
-            .context("Season tools unavailable")?
-            .snapshot(requested.map(String::as_str))
-            .await?;
+        let seasons = self.seasons.as_mut().context("Season tools unavailable")?;
+        let (resolved, snapshot) = match seasons.snapshot(requested.map(String::as_str)).await {
+            Ok(found) => found,
+            Err(_) if !explicit => seasons.snapshot(None).await?,
+            Err(err) => return Err(err),
+        };
         let mut result = snapshot.call(name, args, &mut self.sources, now).await?;
         result["version"] = json!(resolved);
         result["nanoka_version"] = json!(snapshot.version);
@@ -994,7 +1000,12 @@ mod tests {
                 .unwrap(),
             raw
         );
-        for script in ["bad_function(x0)", "1.0 / 0.0", "while true { }", "[[]]"] {
+        for script in [
+            "bad_function(x0)",
+            "1.0 / 0.0",
+            "while true { }",
+            "eval(\"1\")",
+        ] {
             assert!(
                 KitTools::dispatch(
                     &shared,

@@ -70,8 +70,25 @@ pub struct ZZZShiyuDefense {
     pub brief: Option<ZZZShiyuBrief>,
 
     /// All floor detail objects, keyed by name.
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "deserialize_shiyu_layers")]
     pub layers: BTreeMap<String, ZZZShiyuLayerDetail>,
+}
+
+fn deserialize_shiyu_layers<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, ZZZShiyuLayerDetail>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    let mut layers = BTreeMap::new();
+    for (key, value) in raw {
+        if key.ends_with("_layer_detail") && value.is_object() {
+            let detail = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            layers.insert(key, detail);
+        }
+    }
+    Ok(layers)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -529,5 +546,24 @@ mod tests {
         assert_eq!(al.avatar_list[0].name_mi18n, "Велина");
         assert_eq!(al.avatar_list[0].rarity, "S");
         assert_eq!(al.avatar_list[0].rank, 1);
+    }
+
+    #[test]
+    fn shiyu_layers_ignore_null_floors_and_extra_fields() {
+        let json = r#"{
+            "zone_id": 62052,
+            "has_data": true,
+            "max_layer": 7,
+            "all_floor_detail": [],
+            "extra_object": {"unexpected": 1},
+            "fourth_layer_detail": null,
+            "fifth_layer_detail": {
+                "rating": "S",
+                "layer_challenge_info_list": []
+            }
+        }"#;
+        let sd: ZZZShiyuDefense = serde_json::from_str(json).unwrap();
+        assert_eq!(sd.layers.len(), 1);
+        assert!(sd.layers.contains_key("fifth_layer_detail"));
     }
 }

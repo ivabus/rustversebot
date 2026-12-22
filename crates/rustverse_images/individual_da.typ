@@ -1,4 +1,4 @@
-#import "prelude.typ": conf
+#import "prelude.typ": conf, verbatim_digits
 
 #show: conf.with(mode: "da", size: "medium")
 
@@ -6,7 +6,7 @@
 
 
 #align(center)[
-  #input.nick_name
+  #verbatim_digits[#input.nick_name]
   #grid(
     columns: if input.has_hard { 2 } else { 1 },
     align: (right, left),

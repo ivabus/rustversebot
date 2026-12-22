@@ -78,7 +78,7 @@ const FACT_CHECK: &str = "Проверь факты в поле answer по во
 Совет «подожди релиза» требует подтверждения, что агент ещё не вышел. Бета-ревизия карточки сама по себе этого не показывает.
 Пустая выдача поиска подтверждает отсутствие совпадений по запросу в проверенной ревизии. Для вывода о релизном статусе нужно отдельное основание.
 Если основание совета только в названии ветки, убери совет. Версию дебюта указывай лишь при наличии источника.
-У расчёта проверяй происхождение множителей. Если нужно лишь уточнить, что сборка — один из вариантов, сохрани исходную точность ответа;
+У расчёта проверяй происхождение множителей и входных значений: в сессионном ноутбуке compute данные могут поступать через inputs (как из bindings, так и из динамических чтений doc/values с matches), чтения предыдущих ответов инструментов через calls, а также из переменных, функций и выводов (result, stdout) более ранних ячеек compute того же запуска. Если нужно лишь уточнить, что сборка — один из вариантов, сохрани исходную точность ответа;
 подробности о неподтверждённых числах объясни в поле source.
 Не меняй текст по собственной памяти или из-за того, что часть данных отсутствует в резюме. Не дополняй ответ новыми советами.
 Верни JSON с массивом corrections; пустой массив означает, что исправлений не требуется. Для каждой правки укажи original — точную уникальную цитату
@@ -209,7 +209,7 @@ pub(super) async fn proofread(
         });
     let mut rejected = HashSet::new();
     let mut tier = Tier::default();
-    let mut previous = None;
+    let mut applied: Vec<FactReview> = Vec::new();
     let mut review_context: Option<serde_json::Value> = None;
     for _ in 0..MAX_FACT_CHECKS {
         let span = tracing::info_span!(target: "rustverse::ai", "fact_check", otel.status_code = tracing::field::Empty);
@@ -237,22 +237,18 @@ pub(super) async fn proofread(
             }
             Err(err) => return Err(err).context("Не удалось проверить факты в ответе"),
         };
-        if rejected.contains(&corrected)
-            || previous
-                .as_ref()
-                .is_some_and(|prior| review.reverses(prior))
-        {
+        if rejected.contains(&corrected) || applied.iter().any(|prior| review.reverses(prior)) {
             ensure!(tier.promote(), "Фактчек повторяет спорную правку");
             review_context = Some(
                 json!({"conflict":"Поправка отменяет прошлое исправление или возвращает отклонённый текст",
-                "last_applied":previous, "disputed":review}),
+                "last_applied":applied.last(), "disputed":review}),
             );
             continue;
         }
-        if previous.is_some() {
+        if !applied.is_empty() {
             tier.promote();
         }
-        previous = Some(review);
+        applied.push(review);
         review_context = None;
         rejected.insert(answer);
         answer = corrected;

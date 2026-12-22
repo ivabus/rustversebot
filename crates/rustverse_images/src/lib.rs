@@ -187,6 +187,8 @@ fn render_slots() -> &'static tokio::sync::Semaphore {
     &SLOTS
 }
 
+const MAX_PORTRAIT_BYTES: usize = 16 * 1024 * 1024;
+
 fn detect_image_mime(bytes: &[u8], kind: Portrait) -> anyhow::Result<&'static str> {
     let webp = bytes.starts_with(b"RIFF")
         && bytes.get(8..12) == Some(b"WEBP")
@@ -197,16 +199,41 @@ fn detect_image_mime(bytes: &[u8], kind: Portrait) -> anyhow::Result<&'static st
     if webp {
         return Ok("image/webp");
     }
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if bytes.len() >= 24
+        && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        && bytes.ends_with(b"IEND\xaeB`\x82")
+    {
         return Ok("image/png");
     }
-    if matches!(kind, Portrait::Agent) && bytes.starts_with(b"\xff\xd8\xff") {
+    if matches!(kind, Portrait::Agent)
+        && bytes.len() >= 4
+        && bytes.starts_with(b"\xff\xd8\xff")
+        && bytes.ends_with(b"\xff\xd9")
+    {
         return Ok("image/jpeg");
     }
     match kind {
         Portrait::Agent => anyhow::bail!("invalid agent portrait"),
         Portrait::Monster => anyhow::bail!("invalid monster portrait"),
     }
+}
+
+async fn read_bounded_bytes(mut response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = response.content_length() {
+        ensure!(
+            len <= MAX_PORTRAIT_BYTES as u64,
+            "portrait exceeds size limit ({len} bytes)"
+        );
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            out.len().saturating_add(chunk.len()) <= MAX_PORTRAIT_BYTES,
+            "portrait exceeds size limit"
+        );
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 async fn stage_image(
@@ -221,14 +248,15 @@ async fn stage_image(
     let cached = fs::read(&path).await.ok().filter(|data| !data.is_empty());
     let publish = cached.is_none();
     let bytes = if let Some(data) = cached {
-        data.into()
+        data
     } else {
         let response = client.get(url).send().await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             tracing::warn!(url, "image not found (HTTP 404)");
             return Ok(None);
         }
-        response.error_for_status()?.bytes().await?
+        let response = response.error_for_status()?;
+        read_bounded_bytes(response).await?
     };
     ensure!(!bytes.is_empty(), "empty image response");
     // Avoid caching or handing a CDN error page or truncated image to Typst.
@@ -670,9 +698,20 @@ pub async fn shiyu_info(data: &SeasonDetail) -> anyhow::Result<Vec<Vec<u8>>> {
         .values()
         .find(|zone| zone.stage_num == 5 && !zone.child.is_empty())
         .context("Shiyu season has no Critical Node stage 5")?;
+    let order: BTreeMap<String, usize> = stage
+        .child
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| (id.to_string(), idx))
+        .collect();
     let mut input = serde_json::to_value(data)?;
     let zones = input["zone"].as_object_mut().context("missing zones")?;
-    zones.retain(|id, _| id.parse::<u64>().is_ok_and(|id| stage.child.contains(&id)));
+    zones.retain(|id, _| order.contains_key(id));
+    for (id, zone) in zones.iter_mut() {
+        if let Some(&idx) = order.get(id) {
+            zone["child_order"] = serde_json::json!(idx);
+        }
+    }
     ensure!(!zones.is_empty(), "Shiyu stage 5 has no rooms");
     season_album(Template::ShiyuInfo, &input).await
 }
@@ -1120,6 +1159,16 @@ mod tests {
         assert_ne!(
             png_alice, png_al_ice,
             "Alice must not render identically to AlIce"
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_png_and_jpeg_portraits() {
+        assert!(detect_image_mime(b"\x89PNG\r\n\x1a\ntruncated", Portrait::Agent).is_err());
+        assert!(detect_image_mime(b"\xff\xd8\xff\xe0\x00\x10truncated", Portrait::Agent).is_err());
+        assert_eq!(
+            detect_image_mime(include_bytes!("../image/star-icon.png"), Portrait::Agent).unwrap(),
+            "image/png"
         );
     }
 }

@@ -26,14 +26,13 @@ const SCRIPT: &str = include_str!("../web/app.js");
 const MAX_HISTORY_ENTRIES: usize = 200;
 mod admin;
 
-/// Start serving the dashboard until the task is cancelled.
-pub async fn serve(
-    state: Arc<BotState>,
-    bind: SocketAddr,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    log::info!("Web dashboard listening on http://{bind}");
+pub struct PreparedWeb {
+    listener: tokio::net::TcpListener,
+    token: Option<Arc<str>>,
+}
+
+/// Bind the socket and validate operator credentials before spawning the background server.
+pub async fn prepare(bind: SocketAddr) -> anyhow::Result<PreparedWeb> {
     let token = match std::env::var("BOT_WEB_ADMIN_TOKEN") {
         Ok(value) if value.trim().is_empty() => None,
         Ok(value) => {
@@ -46,7 +45,18 @@ pub async fn serve(
         Err(std::env::VarError::NotPresent) => None,
         Err(error) => return Err(error.into()),
     };
-    axum::serve(listener, router(state, token))
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    log::info!("Web dashboard listening on http://{bind}");
+    Ok(PreparedWeb { listener, token })
+}
+
+/// Start serving the dashboard until the task is cancelled.
+pub async fn serve(
+    state: Arc<BotState>,
+    prepared: PreparedWeb,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    axum::serve(prepared.listener, router(state, prepared.token))
         .with_graceful_shutdown(async move {
             while !*shutdown.borrow() {
                 if shutdown.changed().await.is_err() {
@@ -59,18 +69,8 @@ pub async fn serve(
 }
 
 fn router(state: Arc<BotState>, token: Option<Arc<str>>) -> Router {
-    let admin_enabled = token.is_some();
     Router::new()
-        .route(
-            "/",
-            get(move |uri: axum::http::Uri| async move {
-                if admin_enabled && uri.query().is_none() {
-                    admin::index().await
-                } else {
-                    index().await.into_response()
-                }
-            }),
-        )
+        .route("/", get(index))
         .route("/players", get(index))
         .route("/admin", get(admin::index))
         .nest("/api/admin", admin::routes(token))
@@ -106,6 +106,10 @@ async fn trace_request(req: Request, next: axum::middleware::Next) -> Response {
             .headers_mut()
             .entry(header::X_FRAME_OPTIONS)
             .or_insert(header::HeaderValue::from_static("DENY"));
+        response
+            .headers_mut()
+            .entry(header::REFERRER_POLICY)
+            .or_insert(header::HeaderValue::from_static("no-referrer"));
         let status = response.status();
         tracing::Span::current().record("http.response.status_code", i64::from(status.as_u16()));
         if status.is_server_error() {
@@ -613,6 +617,16 @@ mod tests {
                 .as_ref(),
             b"[]"
         );
+        assert_eq!(
+            admin_request(&app, "GET", "/api/admin/unknown", None, "")
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let public_root = admin_request(&app, "GET", "/", None, "").await;
+        assert_eq!(public_root.status(), StatusCode::OK);
+        let root_html = to_bytes(public_root.into_body(), 200_000).await.unwrap();
+        assert!(String::from_utf8_lossy(&root_html).contains("history-form"));
     }
 
     #[tokio::test]

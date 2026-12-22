@@ -232,12 +232,13 @@ async fn deliver_promo_listing(
                             "Could not send promo code {} to chat {chat}: {error:#}",
                             entry.code
                         );
-                        if attempt + 1 < settings.retry_attempts {
-                            tokio::time::sleep(
-                                settings.retry_base_delay * (1_u32 << attempt.min(8)),
-                            )
-                            .await;
-                        }
+                        let Some(wait) =
+                            classify_delivery_retry(&state.db, chat, &error, settings, attempt)
+                                .await
+                        else {
+                            break;
+                        };
+                        tokio::time::sleep(wait).await;
                     }
                 }
             }
@@ -431,7 +432,8 @@ async fn fetch_one_inner(
             let total_score = data.total_score.unwrap_or(0);
             let json = serde_json::to_string(&data).context("failed to serialize DA result")?;
 
-            let has_result = data.has_data.unwrap_or(false) || total_score > 0;
+            let has_result =
+                (data.has_data.unwrap_or(false) || total_score > 0) && !season_start.is_empty();
             if has_result {
                 db.insert_result(
                     uid,
@@ -622,10 +624,12 @@ async fn announce_next_season(
                 }
                 Err(error) => {
                     log::warn!("{kind} announcement {id} for chat {chat}: {error}");
-                    if attempt + 1 < settings.retry_attempts {
-                        tokio::time::sleep(settings.retry_base_delay * (1_u32 << attempt.min(8)))
-                            .await;
-                    }
+                    let Some(wait) =
+                        classify_delivery_retry(&state.db, chat, &error, settings, attempt).await
+                    else {
+                        break;
+                    };
+                    tokio::time::sleep(wait).await;
                 }
             }
         }
@@ -699,17 +703,76 @@ async fn send_checkpoint(
             .await
         {
             Ok(_) => return Ok(true),
-            Err(error) if attempt + 1 == settings.retry_attempts => return Err(error),
             Err(error) => {
                 log::warn!(
                     "Checkpoint {} for chat {chat_id}: {error}",
                     checkpoint.label
                 );
-                tokio::time::sleep(settings.retry_base_delay * (1_u32 << attempt.min(8))).await;
+                let Some(wait) =
+                    classify_delivery_retry(&state.db, chat_id, &error, settings, attempt).await
+                else {
+                    return Err(error);
+                };
+                tokio::time::sleep(wait).await;
             }
         }
     }
     Ok(false)
+}
+
+pub(crate) async fn handle_chat_delivery_failure(
+    db: &crate::db::Db,
+    chat_id: i64,
+    error: &anyhow::Error,
+) -> bool {
+    let Some(req_err) = error.downcast_ref::<teloxide::RequestError>() else {
+        return false;
+    };
+    match req_err {
+        teloxide::RequestError::MigrateToChatId(new_id) => {
+            log::info!("Migrating chat {chat_id} to supergroup {}", new_id.0);
+            if let Err(err) = db.migrate_chat(chat_id, new_id.0).await {
+                log::error!("Could not migrate chat {chat_id} to {}: {err:#}", new_id.0);
+            }
+            true
+        }
+        teloxide::RequestError::Api(
+            teloxide::ApiError::BotBlocked
+            | teloxide::ApiError::BotKicked
+            | teloxide::ApiError::BotKickedFromSupergroup
+            | teloxide::ApiError::ChatNotFound
+            | teloxide::ApiError::UserDeactivated,
+        ) => {
+            log::info!("Removing unreachable chat {chat_id} from scheduled deliveries");
+            if let Err(err) = db.purge_unreachable_chat(chat_id).await {
+                log::error!("Could not purge unreachable chat {chat_id}: {err:#}");
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+async fn classify_delivery_retry(
+    db: &crate::db::Db,
+    chat_id: i64,
+    error: &anyhow::Error,
+    settings: &SchedulerSettings,
+    attempt: usize,
+) -> Option<std::time::Duration> {
+    if handle_chat_delivery_failure(db, chat_id, error).await {
+        return None;
+    }
+    if attempt + 1 >= settings.retry_attempts {
+        return None;
+    }
+    match error.downcast_ref::<teloxide::RequestError>() {
+        Some(teloxide::RequestError::RetryAfter(wait)) => Some(wait.duration()),
+        Some(teloxide::RequestError::Network(_)) | None => {
+            Some(settings.retry_base_delay * (1_u32 << attempt.min(8)))
+        }
+        Some(_) => None,
+    }
 }
 
 /// Post only checkpoints whose short delivery window is currently open.

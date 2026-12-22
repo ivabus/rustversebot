@@ -13,7 +13,7 @@ pub async fn command(
     msg: &Message,
     question: &str,
     state: &std::sync::Arc<BotState>,
-) -> Result<()> {
+) -> Result<bool> {
     let images = msg
         .reply_to_message()
         .filter(|reply| reply.chat.id == msg.chat.id)
@@ -30,17 +30,17 @@ async fn start(
     question: &str,
     state: &std::sync::Arc<BotState>,
     images: Vec<String>,
-) -> Result<()> {
+) -> Result<bool> {
     if !crate::agent_access::check_chat(bot, msg.into(), crate::db::AiFeature::Prompt, state)
         .await?
     {
-        return Ok(());
+        return Ok(false);
     }
     if question.trim().is_empty() && images.is_empty() {
         BotTemplateSender::new(bot, &state.templates)
             .send_to_thread(msg.chat.id, topic(msg), "prompt_usage", &())
             .await?;
-        return Ok(());
+        return Ok(false);
     }
     let session = replied_session(msg, &state.db).await?.unwrap_or_default();
     answer(bot, msg, question, state, session, images).await
@@ -82,7 +82,7 @@ async fn continue_reply(
         && crate::agent_access::check_chat(bot, msg.into(), crate::db::AiFeature::Prompt, state)
             .await?
     {
-        answer(bot, msg, question, state, session, images).await?;
+        let _ = answer(bot, msg, question, state, session, images).await?;
     }
     Ok(())
 }
@@ -94,7 +94,7 @@ async fn answer(
     state: &std::sync::Arc<BotState>,
     session: PromptSession,
     images: Vec<String>,
-) -> Result<()> {
+) -> Result<bool> {
     agent::launch(
         bot,
         msg.into(),
@@ -144,11 +144,22 @@ impl ChatAgent for Question {
                 let mut history = Vec::with_capacity(self.session.turns.len());
                 for turn in self.session.turns.iter().rev() {
                     let mut question = turn.question.clone();
-                    let images = match media::download(&bot, &turn.images, &mut remaining).await {
-                        Ok(images) => images,
-                        Err(_) => {
-                            question.push_str(" [Изображения этой реплики недоступны]");
-                            vec![]
+                    let images = if turn.images.is_empty() {
+                        vec![]
+                    } else if remaining == 0 {
+                        question.push_str(" [Изображения этой реплики недоступны]");
+                        vec![]
+                    } else {
+                        match media::download(&bot, &turn.images, &mut remaining).await {
+                            Ok(images) => images,
+                            Err(err) => {
+                                if media::is_size_error(&err) {
+                                    // Preserve recency order: stop loading older attachments once budget runs out.
+                                    remaining = 0;
+                                }
+                                question.push_str(" [Изображения этой реплики недоступны]");
+                                vec![]
+                            }
                         }
                     };
                     history.push(rustverse_ai::ImagePromptTurn {

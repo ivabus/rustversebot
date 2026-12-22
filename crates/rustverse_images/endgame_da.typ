@@ -7,7 +7,7 @@
 
 #let header = align(center)[
   #image("images/da.webp", width: 33%)
-  #input.name, id: #input.id
+  #input.name, id: #input.id\
   #season_dates(input)
 ]
 
@@ -27,7 +27,7 @@
 #header
 #if buffs.len() > 0 {
   rect(width: 100%, radius: 10pt)[
-    #for (id, buff) in buffs.pairs() [
+    #for (idx, (id, buff)) in buffs.pairs().enumerate() [
 
       #text(size: 11pt)[#buff.title]
 
@@ -35,9 +35,8 @@
       #buff.desc
       #v(0.1cm)
 
-      #if buff != buffs.values().last() [
+      #if idx + 1 < buffs.len() [
         #line(length: 100%, stroke: white)
-        #colbreak()
       ]
     ]
   ]
@@ -59,16 +58,19 @@
     index += 1
     rect(stroke: if mode.zone_type == 1002 { red } else { white }, width: 100%, radius: 10pt)[
       #set text(size: 8pt)
-      #let monsters = room.layer_room.values().first().monster_list.values()
+      #let rooms_list = room.layer_room.values()
+      #let monsters = if rooms_list.len() > 0 { rooms_list.first().monster_list.values() } else { () }
       // Some previews start with an unnamed placeholder for the boss.
       #let boss = monsters.find(m => m.at("name", default: "") != "")
-      #if boss == none { boss = monsters.first() }
+      #if boss == none and monsters.len() > 0 { boss = monsters.first() }
       #text(size: 11pt, baseline: 2pt)[#room.name.replace("_", "_\u{200b}")]
 
-      #affinities(boss.element, stacked: false)
+      #if boss != none [
+        #affinities(boss.element, stacked: false)
 
-      #let stats = boss.stats
-      HP: #stats.at("hp") #h(0.5cm) ATK: #stats.at("attack") #h(0.5cm) DEF: #stats.at("defence")
+        #let stats = boss.stats
+        HP: #int(calc.round(stats.at("hp"))) #h(0.5cm) ATK: #int(calc.round(stats.at("attack"))) #h(0.5cm) DEF: #int(calc.round(stats.at("defence")))
+      ]
 
       #for buff in room.layer_buff.values().filter(x => x.desc.len() != 0) [
         #let lines = buff.desc.replace("\n", "").replace("·", "\n·").trim()

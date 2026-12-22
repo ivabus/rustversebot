@@ -352,6 +352,10 @@ impl LiveOutput<'_> {
                         tokio::time::sleep(wait.duration()).await;
                         continue;
                     }
+                    Err(teloxide::RequestError::Network(_)) if attempt < attempts => {
+                        tokio::time::sleep(Duration::from_secs(1 << attempt.min(4))).await;
+                        continue;
+                    }
                     Err(err) => return Err(err.into()),
                 }
             }
@@ -363,6 +367,9 @@ impl LiveOutput<'_> {
                 Err(err) => match err.downcast_ref::<teloxide::RequestError>() {
                     Some(teloxide::RequestError::RetryAfter(wait)) if attempt < attempts => {
                         tokio::time::sleep(wait.duration()).await
+                    }
+                    Some(teloxide::RequestError::Network(_)) if attempt < attempts => {
+                        tokio::time::sleep(Duration::from_secs(1 << attempt.min(4))).await
                     }
                     _ => return Err(err),
                 },

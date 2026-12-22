@@ -34,7 +34,9 @@ pub(super) fn routes(token: Option<Arc<str>>) -> Router<Arc<BotState>> {
         .route("/chats/{chat}/features/{feature}", put(set_feature))
         .route("/sessions", get(sessions))
         .route("/sessions/{chat}/{root}", get(turns))
-        .route_layer(middleware::from_fn_with_state(token, authorize))
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+        .layer(middleware::from_fn_with_state(token, authorize))
 }
 
 fn token_matches(expected: &[u8], supplied: &[u8]) -> bool {
@@ -56,7 +58,10 @@ async fn authorize(State(token): State<Option<Arc<str>>>, req: Request, next: Ne
         Some(token) if supplied.is_some_and(|v| token_matches(token.as_bytes(), v)) => {
             next.run(req).await
         }
-        Some(_) => StatusCode::UNAUTHORIZED.into_response(),
+        Some(_) => {
+            log::warn!("Rejected unauthorized /api/admin request");
+            StatusCode::UNAUTHORIZED.into_response()
+        }
     };
     response.headers_mut().insert(
         header::CACHE_CONTROL,

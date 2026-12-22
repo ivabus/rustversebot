@@ -77,16 +77,24 @@ impl Db {
         if path.is_empty() {
             bail!("local database URL must include a path after file:");
         }
+        let created_new = path != ":memory:" && !std::path::Path::new(path).exists();
         let database = Builder::new_local(path)
             .build()
             .await
             .with_context(|| format!("opening local libSQL database {path}"))?;
+        #[cfg(unix)]
+        if created_new {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         let db = Self::from_database(database).await?;
         if path != ":memory:" {
             db.connection
                 .lock()
                 .await
-                .execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+                .execute_batch(
+                    "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;",
+                )
                 .await
                 .context("configuring WAL mode")?;
         }
@@ -566,11 +574,78 @@ impl Db {
             .lock()
             .await
             .execute(
-                "INSERT OR REPLACE INTO users(chat_id,telegram_user_id,uid,nickname,registered_at)
-             VALUES (?1,?2,?3,?4,datetime('now'))",
+                "INSERT INTO users(chat_id,telegram_user_id,uid,nickname,registered_at)
+                 VALUES (?1,?2,?3,?4,datetime('now'))
+                 ON CONFLICT(chat_id, uid) DO UPDATE SET
+                   telegram_user_id=excluded.telegram_user_id,
+                   nickname=COALESCE(excluded.nickname, users.nickname)",
                 params![chat_id, telegram_user_id, uid, nickname],
             )
             .await?;
+        Ok(())
+    }
+
+    #[tracing::instrument(
+        target = "rustverse::bot",
+        name = "db.purge_unreachable_chat",
+        skip_all,
+        err
+    )]
+    pub async fn purge_unreachable_chat(&self, chat_id: i64) -> anyhow::Result<()> {
+        let conn = self.connection.lock().await;
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await?;
+        tx.execute("DELETE FROM users WHERE chat_id=?1", [chat_id])
+            .await?;
+        tx.execute("DELETE FROM revision_cursors WHERE chat_id=?1", [chat_id])
+            .await?;
+        tx.execute("DELETE FROM beta_pending_text WHERE chat_id=?1", [chat_id])
+            .await?;
+        tx.execute("DELETE FROM beta_deliveries WHERE chat_id=?1", [chat_id])
+            .await?;
+        tx.execute(
+            "UPDATE chat_features SET diff=0 WHERE chat_id=?1",
+            [chat_id],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    #[tracing::instrument(target = "rustverse::bot", name = "db.migrate_chat", skip_all, err)]
+    pub async fn migrate_chat(&self, old_chat_id: i64, new_chat_id: i64) -> anyhow::Result<()> {
+        if old_chat_id == new_chat_id {
+            return Ok(());
+        }
+        let conn = self.connection.lock().await;
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await?;
+        for table in [
+            "users",
+            "chat_features",
+            "revision_cursors",
+            "promo_chat_baselines",
+            "promo_announcements",
+            "checkpoints_posted",
+            "season_announcements",
+            "beta_deliveries",
+            "beta_pending_text",
+            "prompt_turns",
+        ] {
+            tx.execute(
+                &format!("UPDATE OR IGNORE {table} SET chat_id=?2 WHERE chat_id=?1"),
+                params![old_chat_id, new_chat_id],
+            )
+            .await?;
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE chat_id=?1"),
+                [old_chat_id],
+            )
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
     #[tracing::instrument(target = "rustverse::bot", name = "db.fill_nickname", skip_all, err)]
@@ -699,15 +774,48 @@ impl Db {
         total_score: i64,
         data_json: &str,
     ) -> anyhow::Result<()> {
-        // Only consecutive equal snapshots are redundant. A → B → A is a real change.
-        self.connection.lock().await.execute(
+        // Only consecutive equal battle snapshots are redundant. A → B → A is a real change.
+        // Volatile server percentile fields drift between polls without a new battle;
+        // refresh the latest row's JSON in place so personal cards show the fresh percentile.
+        let conn = self.connection.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT id,season_end,total_score,data_json FROM endgame_results
+                 WHERE uid=?1 AND endgame_type=?2 AND season_start=?3 ORDER BY id DESC LIMIT 1",
+                params![uid, endgame_type, season_start],
+            )
+            .await?;
+        let latest = match rows.next().await? {
+            Some(row) => Some((
+                row.get::<i64>(0)?,
+                row.get::<String>(1)?,
+                row.get::<i64>(2)?,
+                row.get::<String>(3)?,
+            )),
+            None => None,
+        };
+        drop(rows);
+        if let Some((id, prev_end, prev_score, prev_json)) = latest
+            && prev_end == season_end
+            && prev_score == total_score
+            && (prev_json == data_json
+                || battle_snapshot_identity(&prev_json) == battle_snapshot_identity(data_json))
+        {
+            if prev_json != data_json && should_refresh_volatile_fields(&prev_json, data_json) {
+                conn.execute(
+                    "UPDATE endgame_results SET data_json=?1 WHERE id=?2",
+                    params![data_json, id],
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+        conn.execute(
             "INSERT INTO endgame_results(uid,endgame_type,season_start,season_end,total_score,data_json)
-             SELECT ?1,?2,?3,?4,?5,?6 WHERE NOT EXISTS (
-               SELECT 1 FROM (SELECT season_end,total_score,data_json FROM endgame_results
-                 WHERE uid=?1 AND endgame_type=?2 AND season_start=?3 ORDER BY id DESC LIMIT 1)
-               WHERE season_end=?4 AND total_score=?5 AND data_json=?6)",
-            params![uid,endgame_type,season_start,season_end,total_score,data_json],
-        ).await?;
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![uid, endgame_type, season_start, season_end, total_score, data_json],
+        )
+        .await?;
         Ok(())
     }
     #[tracing::instrument(
@@ -1144,7 +1252,9 @@ impl Db {
         let conn = self.connection.lock().await;
         let mut rows = conn
             .query(
-                "SELECT chat_id,COUNT(*) FROM users WHERE chat_id<0 GROUP BY chat_id ORDER BY chat_id",
+                "SELECT u.chat_id,COUNT(*),NULLIF(TRIM(f.title),'')
+                 FROM users u LEFT JOIN chat_features f ON f.chat_id=u.chat_id
+                 WHERE u.chat_id<0 GROUP BY u.chat_id ORDER BY u.chat_id",
                 (),
             )
             .await?;
@@ -1153,6 +1263,7 @@ impl Db {
             out.push(WebChatSummary {
                 chat_id: r.get(0)?,
                 user_count: r.get(1)?,
+                title: r.get(2)?,
             });
         }
         Ok(out)
@@ -1192,11 +1303,28 @@ impl Db {
     ) -> anyhow::Result<Vec<WebHistoryEntry>> {
         let limit = i64::try_from(limit)?;
         let conn = self.connection.lock().await;
-        let mut rows = conn.query(
-            "SELECT endgame_type,season_start,season_end,total_score,fetched_at FROM
-             (SELECT id,endgame_type,season_start,season_end,total_score,fetched_at FROM endgame_results
-              WHERE uid=?1 AND (?2 IS NULL OR endgame_type=?2) ORDER BY id DESC LIMIT ?3)
-             ORDER BY id ASC",params![uid,kind,limit]).await?;
+        let mut rows = match kind {
+            Some(kind) => {
+                conn.query(
+                    "SELECT endgame_type,season_start,season_end,total_score,fetched_at FROM
+                     (SELECT id,endgame_type,season_start,season_end,total_score,fetched_at FROM endgame_results
+                      WHERE uid=?1 AND endgame_type=?2 ORDER BY id DESC LIMIT ?3)
+                     ORDER BY id ASC",
+                    params![uid, kind, limit],
+                )
+                .await?
+            }
+            None => {
+                conn.query(
+                    "SELECT endgame_type,season_start,season_end,total_score,fetched_at FROM
+                     (SELECT id,endgame_type,season_start,season_end,total_score,fetched_at FROM endgame_results
+                      WHERE uid=?1 ORDER BY id DESC LIMIT ?2)
+                     ORDER BY id ASC",
+                    params![uid, limit],
+                )
+                .await?
+            }
+        };
         let mut out = Vec::new();
         while let Some(r) = rows.next().await? {
             out.push(WebHistoryEntry {
@@ -1209,6 +1337,47 @@ impl Db {
         }
         Ok(out)
     }
+}
+
+fn should_refresh_volatile_fields(previous_json: &str, next_json: &str) -> bool {
+    let (Ok(prev), Ok(next)) = (
+        serde_json::from_str::<serde_json::Value>(previous_json),
+        serde_json::from_str::<serde_json::Value>(next_json),
+    ) else {
+        return false;
+    };
+    // Never overwrite a renderable percentile with a null/missing percentile.
+    for ptr in ["/rank_percent", "/hard_rank_percent", "/brief/rank_percent"] {
+        let prev_has = prev.pointer(ptr).is_some_and(|v| !v.is_null());
+        let next_has = next.pointer(ptr).is_some_and(|v| !v.is_null());
+        if prev_has && !next_has {
+            return false;
+        }
+    }
+    true
+}
+
+fn battle_snapshot_identity(data_json: &str) -> serde_json::Value {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(data_json) else {
+        return serde_json::Value::String(data_json.to_owned());
+    };
+    if let Some(obj) = value.as_object_mut() {
+        for volatile in [
+            "rank_percent",
+            "hard_rank_percent",
+            "nick_name",
+            "avatar_icon",
+        ] {
+            obj.remove(volatile);
+        }
+        if let Some(brief) = obj
+            .get_mut("brief")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            brief.remove("rank_percent");
+        }
+    }
+    value
 }
 
 #[derive(Debug, Clone)]
@@ -1275,6 +1444,8 @@ fn leaderboard_score(kind: &str, score: i64, data_json: &str) -> Option<(u32, Le
 pub struct WebChatSummary {
     pub chat_id: i64,
     pub user_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WebLeaderboardEntry {
@@ -2352,5 +2523,87 @@ mod tests {
             .get(0)
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn drifting_rank_percent_updates_in_place_without_duplicating_history() {
+        let db = Db::new_test().await.unwrap();
+        let uid = "150000001";
+        for (percent, hard_percent) in [(110, 210), (145, 250), (190, 280)] {
+            let json = serde_json::json!({
+                "total_score": 85000,
+                "rank_percent": percent,
+                "hard_rank_percent": hard_percent,
+                "list": [{"score": 85000}]
+            })
+            .to_string();
+            db.insert_result(
+                uid,
+                "deadly_assault",
+                "2026-12-01",
+                "2026-12-15",
+                85000,
+                &json,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            db.web_history(uid, Some("deadly_assault"), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let latest = db
+            .find_latest_result(uid, "deadly_assault", |row| {
+                serde_json::from_str::<serde_json::Value>(&row.data_json).ok()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest["rank_percent"], 190);
+
+        for percent in [320, 415] {
+            let json = serde_json::json!({
+                "brief": {"score": 50000, "rank_percent": percent, "rating": "S+"},
+                "fifth_layer_detail": {"rating": "S"}
+            })
+            .to_string();
+            db.insert_result(
+                uid,
+                "shiyu_defense",
+                "2026-12-01",
+                "2026-12-15",
+                50000,
+                &json,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            db.web_history(uid, Some("shiyu_defense"), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_and_migrate_chat_clean_up_scheduled_subscriptions() {
+        let db = Db::new_test().await.unwrap();
+        db.add_user(-100, 1, "150000001", Some("Player"))
+            .await
+            .unwrap();
+        db.set_feature(-100, AiFeature::Diff, true).await.unwrap();
+        db.migrate_chat(-100, -1000200).await.unwrap();
+        assert!(db.get_user(-100, "150000001").await.unwrap().is_none());
+        assert!(db.get_user(-1000200, "150000001").await.unwrap().is_some());
+        assert!(db.feature_enabled(-1000200, AiFeature::Diff).await.unwrap());
+
+        db.purge_unreachable_chat(-1000200).await.unwrap();
+        assert!(db.get_user(-1000200, "150000001").await.unwrap().is_none());
+        assert!(!db.feature_enabled(-1000200, AiFeature::Diff).await.unwrap());
     }
 }

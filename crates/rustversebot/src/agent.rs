@@ -97,12 +97,7 @@ pub(crate) async fn launch(
     command: &'static str,
     state: &Arc<BotState>,
     agent: impl ChatAgent,
-) -> Result<()> {
-    let Some(slot) =
-        agent_access::admit(bot, address.chat, address.thread, user, command, state).await?
-    else {
-        return Ok(());
-    };
+) -> Result<bool> {
     let totals = PromptProgress::default();
     let initial = agent.initial_status();
     let model = match initial {
@@ -110,6 +105,11 @@ pub(crate) async fn launch(
         Status::Activity { .. } => state.ai_model().await?.to_string(),
     };
     let rendered = initial.render(&state.templates, &model, &totals)?;
+    let Some(slot) =
+        agent_access::admit(bot, address.chat, address.thread, user, command, state).await?
+    else {
+        return Ok(false);
+    };
     let last = rendered.text.clone();
     let target = LiveOutput {
         bot,
@@ -134,6 +134,7 @@ pub(crate) async fn launch(
     slot.send(
         cancellation,
         Box::pin(async move {
+            use futures_util::FutureExt;
             let span = agent.initial_status().trace(command, &model);
             let mut run = AgentRun {
                 output: LiveOutput {
@@ -148,8 +149,13 @@ pub(crate) async fn launch(
                 retry_at: None,
             };
             let generate = async {
-                let outcome =
-                    rustverse_ai::telemetry::observe(span, agent.execute(&mut run, &state)).await;
+                let outcome = std::panic::AssertUnwindSafe(rustverse_ai::telemetry::observe(
+                    span,
+                    agent.execute(&mut run, &state),
+                ))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Внутренняя ошибка обработки запроса.")));
                 if let Some(at) = run.retry_at.take() {
                     tokio::time::sleep_until(at).await;
                 }
@@ -187,7 +193,7 @@ pub(crate) async fn launch(
             delivered
         }),
     );
-    Ok(())
+    Ok(true)
 }
 
 impl AgentRun<'_> {

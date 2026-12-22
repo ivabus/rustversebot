@@ -231,23 +231,51 @@ pub(crate) fn field<'a>(table: &'a [Value], object: &Value, key: &str) -> Result
     )
 }
 
+const MAX_RESOLVED_NODES: usize = 250_000;
+
 pub(crate) fn resolve(value: &Value, table: &[Value], depth: u8) -> Result<Value> {
+    let mut budget = MAX_RESOLVED_NODES;
+    resolve_bounded(value, table, depth, &mut budget)
+}
+
+fn resolve_bounded(
+    value: &Value,
+    table: &[Value],
+    depth: u8,
+    remaining_nodes: &mut usize,
+) -> Result<Value> {
     ensure!(
         depth < 64,
         "Слишком большая глубина вложенности данных GachaBase"
     );
-    let child = |index: &Value| resolve(referenced(table, index)?, table, depth + 1);
+    ensure!(
+        *remaining_nodes > 0,
+        "Слишком большой объём раскрытых данных GachaBase"
+    );
+    *remaining_nodes -= 1;
     match value {
-        Value::Array(items) => items
-            .iter()
-            .map(child)
-            .collect::<Result<_>>()
-            .map(Value::Array),
-        Value::Object(fields) => fields
-            .iter()
-            .map(|(key, i)| Ok((key.clone(), child(i)?)))
-            .collect::<Result<_>>()
-            .map(Value::Object),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for index in items {
+                out.push(resolve_bounded(
+                    referenced(table, index)?,
+                    table,
+                    depth + 1,
+                    remaining_nodes,
+                )?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(fields) => {
+            let mut out = serde_json::Map::with_capacity(fields.len());
+            for (key, index) in fields {
+                out.insert(
+                    key.clone(),
+                    resolve_bounded(referenced(table, index)?, table, depth + 1, remaining_nodes)?,
+                );
+            }
+            Ok(Value::Object(out))
+        }
         scalar => Ok(scalar.clone()),
     }
 }
@@ -297,5 +325,12 @@ mod tests {
             Comparison::parse(&SUNBRINGER.replace("zzz.gachabase.net", "example.org")).is_err()
         );
         assert!(Comparison::parse(&SUNBRINGER.replace("prev=", "cur=")).is_err());
+    }
+
+    #[test]
+    fn rejects_exponential_dag_expansion_within_depth_limit() {
+        let mut table: Vec<Value> = (1..=35).map(|next| json!([next, next])).collect();
+        table.push(json!(0));
+        assert!(resolve(&table[0], &table, 0).is_err());
     }
 }

@@ -358,9 +358,10 @@ pub async fn diff_command(
     user: Option<&teloxide::types::User>,
     args: &str,
     state: &std::sync::Arc<BotState>,
-) -> Result<()> {
+) -> Result<bool> {
     if args.trim().is_empty() {
-        return picker(bot, address, user, "menu", state).await;
+        picker(bot, address, user, "menu", state).await?;
+        return Ok(true);
     }
     command(bot, address, user, args, state, true).await
 }
@@ -395,7 +396,7 @@ pub async fn picker(
                 ("branch", buttons, "", false)
             }
             ["pair", before, after] => {
-                return command(
+                let _ = command(
                     bot,
                     address,
                     user,
@@ -403,7 +404,8 @@ pub async fn picker(
                     state,
                     true,
                 )
-                .await;
+                .await?;
+                return Ok(());
             }
             ["branch", _] | ["from", _] => {
                 let token = fields[1];
@@ -499,10 +501,10 @@ pub async fn command(
     args: &str,
     state: &std::sync::Arc<BotState>,
     compare: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let chat = address.chat;
     if !crate::agent_access::check_chat(bot, address, crate::db::AiFeature::Diff, state).await? {
-        return Ok(());
+        return Ok(false);
     }
     let sender = BotTemplateSender::new(bot, &state.templates);
     let args: Vec<_> = args.split_whitespace().collect();
@@ -513,7 +515,7 @@ pub async fn command(
             sender
                 .send_to_thread(chat, address.thread, "beta_usage", &())
                 .await?;
-            return Ok(());
+            return Ok(false);
         }
     };
     agent::launch(
@@ -651,6 +653,20 @@ async fn poll_branch(
         } else {
             match revisions(&state.beta.client, Some(&cursor), Some(&latest.current)).await {
                 Ok(rows) => rows,
+                Err(e) if e.downcast_ref::<reqwest::Error>().is_none() => {
+                    log::warn!(
+                        "Revision cursor {cursor} is no longer in {} history ({e:#}); fast-forwarding to {}",
+                        branch.name(),
+                        latest.previous
+                    );
+                    for &chat in &chats {
+                        let _ = state
+                            .db
+                            .advance_revision(chat, branch.name(), &cursor, &latest.previous)
+                            .await;
+                    }
+                    vec![latest.clone()]
+                }
                 Err(e) => {
                     log::warn!("Cannot load beta revisions after {cursor}: {e:#}");
                     continue;
@@ -702,7 +718,11 @@ async fn deliver_revision(
         match delivery {
             Ok(true) => successful.push(chat),
             Ok(false) => {}
-            Err(error) => log::warn!("Beta revision {} for chat {chat}: {error:#}", row.current),
+            Err(error) => {
+                let _ =
+                    crate::scheduler::handle_chat_delivery_failure(&state.db, chat, &error).await;
+                log::warn!("Beta revision {} for chat {chat}: {error:#}", row.current);
+            }
         }
     }
     *active = successful;

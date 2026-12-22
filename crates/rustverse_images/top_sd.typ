@@ -1,4 +1,4 @@
-#import "prelude.typ": conf
+#import "prelude.typ": conf, verbatim_digits
 #show: conf.with(mode: "shiyu", size: "small")
 
 #align(center)[
@@ -17,7 +17,7 @@
 #let input = json("input.json");
 #for (n, player) in input.top.enumerate() {
   rect(stroke: white, width: 100%, inset: 10pt, radius: 10pt)[
-    #pad(right: 85pt)[#(n + 1). #player.nickname]
+    #pad(right: 85pt)[#(n + 1). #verbatim_digits[#player.nickname]]
     #place(right + horizon)[#player.score]
     #place(center + horizon, dx: 48pt)[
       #format_rating(player.rating)

@@ -15,6 +15,7 @@
 .env
 .env.*
 !.env.example
+cookies.txt
 
 # Local logs, backups, and archives
 *.log

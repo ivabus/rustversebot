@@ -77,6 +77,7 @@ impl<'a> BotTemplateSender<'a> {
     pub async fn send_photo<S: Serialize>(
         &self,
         chat_id: ChatId,
+        thread: Option<teloxide::types::ThreadId>,
         photo: InputFile,
         caption_template: &str,
         data: &S,
@@ -87,7 +88,7 @@ impl<'a> BotTemplateSender<'a> {
             .with_context(|| {
                 format!("failed to render Telegram caption template {caption_template}")
             })?;
-        send_photo_with_rendered(self.bot, chat_id, photo, rendered)
+        send_card(self.bot, chat_id, thread, photo, rendered, None)
             .await
             .with_context(|| format!("failed to send Telegram caption template {caption_template}"))
     }
@@ -95,13 +96,14 @@ impl<'a> BotTemplateSender<'a> {
     pub async fn send_photo_with_keyboard<S: Serialize>(
         &self,
         chat_id: ChatId,
+        thread: Option<teloxide::types::ThreadId>,
         photo: InputFile,
         caption_template: &str,
         data: &S,
         keyboard: InlineKeyboardMarkup,
     ) -> anyhow::Result<Message> {
         let rendered = self.templates.render(caption_template, data)?;
-        send_card(self.bot, chat_id, photo, rendered, Some(keyboard)).await
+        send_card(self.bot, chat_id, thread, photo, rendered, Some(keyboard)).await
     }
 
     pub async fn send_rendered_message(
@@ -127,7 +129,18 @@ impl<'a> BotTemplateSender<'a> {
         photo: InputFile,
         rendered: RenderedTemplate,
     ) -> anyhow::Result<Message> {
-        send_photo_with_rendered(self.bot, chat_id, photo, rendered).await
+        self.send_photo_with_rendered_to_thread(chat_id, None, photo, rendered)
+            .await
+    }
+
+    pub async fn send_photo_with_rendered_to_thread(
+        &self,
+        chat_id: ChatId,
+        thread: Option<teloxide::types::ThreadId>,
+        photo: InputFile,
+        rendered: RenderedTemplate,
+    ) -> anyhow::Result<Message> {
+        send_card(self.bot, chat_id, thread, photo, rendered, None).await
     }
 
     pub async fn send_season_cards(
@@ -136,16 +149,40 @@ impl<'a> BotTemplateSender<'a> {
         photos: &[InputFile],
         caption: Option<&RenderedTemplate>,
     ) -> anyhow::Result<()> {
+        self.send_season_cards_to_thread(chat, None, photos, caption)
+            .await
+    }
+
+    pub async fn send_season_cards_to_thread(
+        &self,
+        chat: ChatId,
+        thread: Option<teloxide::types::ThreadId>,
+        photos: &[InputFile],
+        caption: Option<&RenderedTemplate>,
+    ) -> anyhow::Result<()> {
         if let [photo] = photos {
             if let Some(caption) = caption {
-                self.send_photo_with_rendered(chat, photo.clone(), caption.clone())
-                    .await?;
+                self.send_photo_with_rendered_to_thread(
+                    chat,
+                    thread,
+                    photo.clone(),
+                    caption.clone(),
+                )
+                .await?;
             } else {
-                self.bot.send_photo(chat, photo.clone()).traced().await?;
+                let mut request = self.bot.send_photo(chat, photo.clone());
+                if let Some(thread) = thread {
+                    request = request.message_thread_id(thread);
+                }
+                request.traced().await?;
             }
         } else {
             let media = season_album(photos, caption)?;
-            let sent = self.bot.send_media_group(chat, media).traced().await?;
+            let mut request = self.bot.send_media_group(chat, media);
+            if let Some(thread) = thread {
+                request = request.message_thread_id(thread);
+            }
+            let sent = request.traced().await?;
             anyhow::ensure!(
                 sent.len() == photos.len(),
                 "Telegram confirmed an incomplete season album"
@@ -203,18 +240,10 @@ async fn send_rendered_to_thread(
     }
 }
 
-pub async fn send_photo_with_rendered(
-    bot: &Bot,
-    chat_id: ChatId,
-    photo: InputFile,
-    rendered: RenderedTemplate,
-) -> anyhow::Result<Message> {
-    send_card(bot, chat_id, photo, rendered, None).await
-}
-
 async fn send_card(
     bot: &Bot,
     chat_id: ChatId,
+    thread: Option<teloxide::types::ThreadId>,
     photo: InputFile,
     rendered: RenderedTemplate,
     keyboard: Option<InlineKeyboardMarkup>,
@@ -224,6 +253,9 @@ async fn send_card(
     let mut request = bot
         .send_photo(chat_id, photo.clone())
         .caption(rendered.text.clone());
+    if let Some(thread) = thread {
+        request = request.message_thread_id(thread);
+    }
     if let Some(mode) = mode {
         request = request.parse_mode(mode);
     }
@@ -241,6 +273,9 @@ async fn send_card(
     let mut document = bot
         .send_document(chat_id, photo.file_name("card.png"))
         .caption(rendered.text);
+    if let Some(thread) = thread {
+        document = document.message_thread_id(thread);
+    }
     if let Some(mode) = mode {
         document = document.parse_mode(mode);
     }
@@ -328,10 +363,19 @@ mod tests {
                 }),
             )
             .unwrap();
+        let single_endgame = templates
+            .render(
+                "endgame_season",
+                &serde_json::json!({
+                    "endgame":"Deadly Assault","season_id":690521,"begin":"Бета-превью · дата не объявлена"
+                }),
+            )
+            .unwrap();
         for (len, caption) in [
             (8, Some(&pair)),
             (10, Some(&pair)),
             (5, Some(&announcement)),
+            (4, Some(&single_endgame)),
             (3, Some(&shiyu)),
             (3, None),
         ] {

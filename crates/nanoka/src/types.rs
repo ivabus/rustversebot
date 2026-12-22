@@ -36,10 +36,9 @@ impl EndgameType {
     /// 6-digit (`620561`, `690441`) IDs resolve correctly:
     /// `61…`/`62…` → Shiyu, `69…` → Deadly Assault.
     pub fn from_id(id: u64) -> Option<Self> {
-        let s = id.to_string();
-        match s.get(..2)? {
-            "61" | "62" => Some(EndgameType::ShiyuDefence),
-            "69" => Some(EndgameType::DeadlyAssault),
+        match id {
+            61_000..=62_999 | 610_000..=629_999 => Some(EndgameType::ShiyuDefence),
+            69_000..=69_999 | 690_000..=699_999 => Some(EndgameType::DeadlyAssault),
             _ => None,
         }
     }
@@ -481,13 +480,8 @@ impl BossSeasonDetail {
 
         let max_level = rates.len();
         let lvl = level.unwrap_or(max_level).clamp(1, max_level);
-        let rate = &rates[lvl - 1];
-
-        let hp_cumul_mult: f64 = rates[..lvl]
-            .iter()
-            .map(|r| r.hp_rate as f64 / 10000.0)
-            .sum();
-        let atk_mult = 1.0 + rate.atk_rate as f64 / 10000.0;
+        let slice = &rates[..lvl];
+        let atk_mult = 1.0 + slice[lvl - 1].atk_rate as f64 / 10000.0;
 
         let Some(mode) = self.modes.get_mut(mode_index) else {
             return;
@@ -495,7 +489,11 @@ impl BossSeasonDetail {
         for zone in mode.zone.values_mut() {
             for room in zone.layer_room.values_mut() {
                 for monster in room.monster_list.values_mut() {
-                    monster.stats.hp = (monster.stats.hp * hp_cumul_mult).floor();
+                    let hp: f64 = slice
+                        .iter()
+                        .map(|r| monster.stats.hp * r.hp_rate as f64 / 10000.0)
+                        .sum();
+                    monster.stats.hp = hp.floor();
                     monster.stats.attack = (monster.stats.attack * atk_mult).floor();
                 }
             }

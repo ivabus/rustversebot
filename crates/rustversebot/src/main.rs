@@ -92,6 +92,25 @@ fn command_text(text: String) -> Result<(String,), teloxide::utils::command::Par
     Ok((text,))
 }
 
+// teloxide splits the command token only on ASCII spaces. Normalize a leading
+// newline or tab after `/cmd[@bot]` while preserving multiline argument bodies.
+fn parse_bot_command(
+    text: &str,
+    bot_name: &str,
+) -> Result<Command, teloxide::utils::command::ParseError> {
+    if text.starts_with('/')
+        && let Some((idx, ch)) = text.char_indices().find(|(_, c)| c.is_whitespace())
+        && ch != ' '
+    {
+        let mut normalized = String::with_capacity(text.len());
+        normalized.push_str(&text[..idx]);
+        normalized.push(' ');
+        normalized.push_str(&text[idx + ch.len_utf8()..]);
+        return Command::parse(&normalized, bot_name);
+    }
+    Command::parse(text, bot_name)
+}
+
 impl Command {
     fn trace_name(&self) -> &'static str {
         match self {
@@ -153,7 +172,12 @@ impl BotState {
             .db
             .model_override()
             .await?
-            .or_else(|| std::env::var("OPENAI_MODEL").ok())
+            .or_else(|| {
+                std::env::var("OPENAI_MODEL")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| "auto".into()))
     }
 
@@ -162,7 +186,8 @@ impl BotState {
         if setting == "auto" {
             return std::env::var("OPENAI_MODEL")
                 .ok()
-                .filter(|s| s != "auto")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty() && s != "auto")
                 .unwrap_or_else(|| rustverse_ai::DEFAULT_MODEL.into())
                 .parse();
         }
@@ -195,10 +220,20 @@ async fn main() -> anyhow::Result<()> {
     let templates = templates::TemplateEngine::new()?;
     log::info!("Templates loaded");
 
-    let public_web_url = std::env::var("BOT_PUBLIC_WEB_URL")
-        .ok()
-        .map(|value| value.trim_end_matches('/').to_owned())
-        .filter(|value| !value.is_empty());
+    let public_web_url = match std::env::var("BOT_PUBLIC_WEB_URL") {
+        Ok(value) if !value.trim().is_empty() => {
+            let trimmed = value.trim().trim_end_matches('/').to_owned();
+            let parsed = url::Url::parse(&trimmed)
+                .with_context(|| format!("BOT_PUBLIC_WEB_URL is not a valid URL: {trimmed:?}"))?;
+            anyhow::ensure!(
+                matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
+                "BOT_PUBLIC_WEB_URL must use http:// or https://"
+            );
+            Some(trimmed)
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error).context("could not read BOT_PUBLIC_WEB_URL"),
+    };
     let (ai_jobs, ai_queue) = ai_jobs::channel();
     let state = Arc::new(BotState {
         ai_jobs,
@@ -236,10 +271,11 @@ async fn main() -> anyhow::Result<()> {
             let bind = value
                 .parse::<SocketAddr>()
                 .with_context(|| format!("BOT_WEB_BIND must be a socket address, got {value:?}"))?;
+            let prepared = web::prepare(bind).await?;
             let web_state = state.clone();
             let web_shutdown = shutdown_tx.subscribe();
             Some(tokio::spawn(async move {
-                if let Err(error) = web::serve(web_state, bind, web_shutdown).await {
+                if let Err(error) = web::serve(web_state, prepared, web_shutdown).await {
                     log::error!("Web dashboard crashed: {error:#}");
                 }
             }))
@@ -269,7 +305,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .branch(
             Update::filter_message()
-                .filter_command::<Command>()
+                .filter_map(|msg: Message, me: teloxide::types::Me| {
+                    msg.text()
+                        .and_then(|text| parse_bot_command(text, me.username()).ok())
+                })
                 .endpoint(handlers::command_handler),
         )
         .branch(
@@ -311,10 +350,12 @@ async fn main() -> anyhow::Result<()> {
     if let Err(error) = scheduler_task.await {
         log::error!("Scheduler task could not be joined: {error}");
     }
-    if let Some(task) = web_task
-        && let Err(error) = task.await
-    {
-        log::error!("Web dashboard task could not be joined: {error}");
+    if let Some(task) = web_task {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), task).await {
+            Ok(Err(error)) => log::error!("Web dashboard task could not be joined: {error}"),
+            Ok(Ok(())) => {}
+            Err(_) => log::warn!("Web dashboard shutdown timed out after 5s"),
+        }
     }
 
     Ok(())
@@ -390,5 +431,19 @@ mod command_tests {
             menu.iter()
                 .all(|c| !c.command.starts_with('/') && c.command != "top_sd")
         );
+    }
+
+    #[test]
+    fn multiline_commands_parse_without_losing_body_newlines() {
+        match parse_bot_command("/prompt\nПервая строка\nВторая строка", "bot")
+        {
+            Ok(Command::Prompt(body)) => assert_eq!(body, "Первая строка\nВторая строка"),
+            _ => panic!("expected multiline prompt command"),
+        }
+        match parse_bot_command("/prompt@bot\nВопрос", "bot") {
+            Ok(Command::Prompt(body)) => assert_eq!(body, "Вопрос"),
+            _ => panic!("expected targeted multiline prompt command"),
+        }
+        assert!(parse_bot_command("/prompt@other\nВопрос", "bot").is_err());
     }
 }

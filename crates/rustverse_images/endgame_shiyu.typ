@@ -53,8 +53,8 @@
 ]
 
 #let rooms = input.zone.values().filter(
-  room => room.layer_room.len() > 0 and "Critical" not in room.name
-).sorted(key: room => room.name)
+  room => room.layer_room.len() > 0
+).sorted(key: room => (room.at("child_order", default: 999), room.name))
 // Reserve up to six photos for Deadly Assault in a paired album.
 #let per-page = calc.max(1, calc.ceil(rooms.len() / 4))
 #header
@@ -66,17 +66,8 @@
   rect(width: 100%, radius: 10pt)[
     #set text(size: 8pt)
     #text(size: 11pt, baseline: 2pt)[#room.name]
-    #let elements = room.layer_room.values().first().monster_list.values().first().element
-
-    #affinities(elements)
-
-    // Nanoka repeats the universal scoring rules under this ID in every room.
-    #for (_, buff) in room.layer_buff.pairs().filter(p => p.first() != "62001001" and p.last().desc.len() != 0) [
-      #let lines = buff.desc.replace("\n", "").replace("·", "\n·").trim()
-      #lines\
-    ]
-
-    #grid(columns: (1fr,), inset: 4pt, ..room
+    #let monsters = (
+      room
         .layer_room
         .values()
         .first()
@@ -84,16 +75,27 @@
         .values()
         .sorted(key: x => x.stats.at("hp"))
         .rev()
-        .map(monster => [
+    )
+    #if monsters.len() > 0 [
+      #affinities(monsters.first().element)
+    ]
+
+    // Nanoka repeats the universal scoring rules under this ID in every room.
+    #for (_, buff) in room.layer_buff.pairs().filter(p => p.first() != "62001001" and p.last().desc.len() != 0) [
+      #let lines = buff.desc.replace("\n", "").replace("·", "\n·").trim()
+      #lines\
+    ]
+
+    #grid(columns: (1fr,), inset: 4pt, ..monsters.map(monster => [
           #rect(width: 100%)[
             #with-portrait(monster)[
               #monster.name.replace("_", "_\u{200b}")\
               #let stats = monster.stats
               #affinities(monster.element)
 
-              HP: #int(stats.at("hp"))\
-              ATK: #int(stats.at("attack"))\
-              DEF: #int(stats.at("defence"))\
+              HP: #int(calc.round(stats.at("hp")))\
+              ATK: #int(calc.round(stats.at("attack")))\
+              DEF: #int(calc.round(stats.at("defence")))\
             ]
           ]
         ]))

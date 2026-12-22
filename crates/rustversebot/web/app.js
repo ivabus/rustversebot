@@ -43,7 +43,9 @@ async function loadBoard() {
       score.className = "number";
       score.textContent = scores.format(player.total_score);
     }
-    el("summary").textContent = data.length ? "Игроков в рейтинге: " + data.length : "Для этого режима пока нет результатов.";
+    el("summary").textContent = data.length
+      ? "Игроков в рейтинге: " + data.length + (data[0].season_start ? " · сезон " + data[0].season_start.split(" ")[0] : "")
+      : "Для этого режима пока нет результатов.";
   } catch { if (request === boardRequest) el("summary").textContent = "Не удалось загрузить рейтинг."; }
 }
 
@@ -59,7 +61,7 @@ function draw(data) {
   const values = data.map(row => row.total_score);
   const min = Math.min(...values), max = Math.max(...values);
   const points = values.map((score, i) => [
-    65 + i * 810 / Math.max(1, values.length - 1),
+    values.length === 1 ? 475 : 75 + i * 800 / (values.length - 1),
     max === min ? 105 : 185 - 155 * (score - min) / (max - min)
   ]);
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -73,10 +75,12 @@ function draw(data) {
     return node;
   };
   for (const [value, y] of max === min ? [[max,105]] : [[max,30],[min,185]]) {
-    append("line", {class:"chart-grid", x1:65, x2:875, y1:y, y2:y});
+    append("line", {class:"chart-grid", x1:75, x2:875, y1:y, y2:y});
     append("text", {class:"chart-label", x:0, y:y+4}).textContent = scores.format(value);
   }
-  append("polyline", {class:"chart-line", points:points.map(point => point.join(",")).join(" ")});
+  if (points.length > 1) {
+    append("polyline", {class:"chart-line", points:points.map(point => point.join(",")).join(" ")});
+  }
   points.forEach(([x,y], i) => {
     const dot = append("circle", {class:"chart-dot", cx:x, cy:y, r:4});
     const title = document.createElementNS(svg.namespaceURI, "title");
@@ -85,7 +89,12 @@ function draw(data) {
   });
   const legend = document.createElement("div");
   legend.className = "legend";
-  for (const label of ["Снимков: " + data.length, (data[0].season_start_msk || "—") + " — " + (data.at(-1).season_end_msk || "—")]) {
+  const labels = [
+    "Снимков: " + data.length,
+    (data[0].season_start_msk || "—") + " — " + (data.at(-1).season_end_msk || "—")
+  ];
+  if (kind.value === "deadly_assault") labels.push("Очки обычного режима");
+  for (const label of labels) {
     const span = document.createElement("span");
     span.textContent = label;
     legend.append(span);
@@ -116,7 +125,10 @@ async function init() {
       placeholder.disabled = true;
       chat.add(placeholder);
     }
-    for (const item of chats) chat.add(new Option("Чат " + item.chat_id + " · " + item.user_count + " игр.", item.chat_id));
+    for (const item of chats) {
+      const name = item.title || ("Чат " + item.chat_id);
+      chat.add(new Option(name + " · " + item.user_count + " игр.", item.chat_id));
+    }
     if (selected) chat.value = String(selected.chat_id);
     else if (validUid(uid)) chat.value = "";
     if (chat.value) loadBoard();

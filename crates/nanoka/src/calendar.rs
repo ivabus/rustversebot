@@ -32,28 +32,39 @@ pub struct IndexedSeason {
     pub ends_at: Option<DateTime<Utc>>,
 }
 
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
 pub fn indexed_season(
     id: &str,
     meta: &SeasonMeta,
     endgame_type: EndgameType,
     sort: u32,
 ) -> Option<IndexedSeason> {
-    if !(id.len() == 5 || id.len() == 6) || meta.sort != sort {
+    if !(id.len() == 5 || id.len() == 6)
+        || !id.bytes().all(|b| b.is_ascii_digit())
+        || meta.sort != sort
+    {
         return None;
     }
     let id = id.parse::<u64>().ok()?;
     if EndgameType::from_id(id) != Some(endgame_type) {
         return None;
     }
-    let (begin, end) = match meta.live_begin.as_deref() {
-        Some(start) => (start, meta.live_end.as_deref()),
-        None => (meta.begin.as_deref()?, meta.end.as_deref()),
+    let live_begin = non_empty(meta.live_begin.as_deref());
+    let (begin, end) = match live_begin {
+        Some(start) => (start, non_empty(meta.live_end.as_deref())),
+        None => (
+            non_empty(meta.begin.as_deref())?,
+            non_empty(meta.end.as_deref()),
+        ),
     };
     let sequence_id = if id >= 100_000 { id / 10 } else { id };
     Some(IndexedSeason {
         id,
         sequence_id,
-        is_preview: id != sequence_id && meta.live_begin.is_none(),
+        is_preview: id != sequence_id && live_begin.is_none(),
         starts_at: parse_europe_time(begin)?,
         ends_at: end.and_then(parse_europe_time),
     })
@@ -99,20 +110,83 @@ pub fn current_live_season(
     entries: &[IndexedSeason],
     now: DateTime<Utc>,
 ) -> Option<&IndexedSeason> {
-    entries
+    let latest_started = entries
         .iter()
-        .filter(|s| !s.is_preview)
-        .filter(|s| {
-            s.starts_at <= now
-                && s.ends_at
-                    .is_none_or(|end| now.timestamp() <= end.timestamp())
-        })
-        .max_by_key(|s| (s.starts_at, s.id == s.sequence_id, s.id))
+        .filter(|s| !s.is_preview && s.starts_at <= now)
+        .max_by_key(|s| (s.starts_at, s.id == s.sequence_id, s.id))?;
+    latest_started
+        .ends_at
+        .is_none_or(|end| now.timestamp() <= end.timestamp())
+        .then_some(latest_started)
 }
 
 pub fn endgame_index_sort(endgame_type: EndgameType) -> u32 {
     match endgame_type {
         EndgameType::ShiyuDefence => 1,
         EndgameType::DeadlyAssault => 9,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn open_ended_season_does_not_resurrect_after_a_newer_season_ends() {
+        let seasons = HashMap::from([
+            (
+                "690421".to_owned(),
+                SeasonMeta {
+                    sort: 9,
+                    en: String::new(),
+                    ko: String::new(),
+                    zh: String::new(),
+                    ja: String::new(),
+                    begin: Some("2026-06-10 04:00:00".into()),
+                    end: None,
+                    live_begin: Some("2026-07-15 04:00:00".into()),
+                    live_end: None,
+                },
+            ),
+            (
+                "690431".to_owned(),
+                SeasonMeta {
+                    sort: 9,
+                    en: String::new(),
+                    ko: String::new(),
+                    zh: String::new(),
+                    ja: String::new(),
+                    begin: None,
+                    end: None,
+                    live_begin: Some("2026-07-29 04:00:00".into()),
+                    live_end: Some("2026-08-12 03:59:59".into()),
+                },
+            ),
+        ]);
+        let during_first = Utc.with_ymd_and_hms(2026, 7, 20, 0, 0, 0).unwrap();
+        assert_eq!(
+            select_indexed_season(
+                &seasons,
+                EndgameType::DeadlyAssault,
+                9,
+                SeasonPosition::Current,
+                during_first,
+            )
+            .unwrap()
+            .id,
+            690421
+        );
+        let after_second = Utc.with_ymd_and_hms(2026, 8, 13, 0, 0, 0).unwrap();
+        assert!(
+            select_indexed_season(
+                &seasons,
+                EndgameType::DeadlyAssault,
+                9,
+                SeasonPosition::Current,
+                after_second,
+            )
+            .is_none()
+        );
     }
 }

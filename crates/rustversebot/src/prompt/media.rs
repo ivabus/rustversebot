@@ -35,7 +35,7 @@ pub(super) fn image_id(msg: &Message) -> Option<&str> {
     let supported = doc
         .mime_type
         .as_ref()
-        .is_some_and(|m| m.type_().as_str() == "image")
+        .is_some_and(|m| matches!(m.essence_str(), "image/jpeg" | "image/png" | "image/webp"))
         || doc
             .file_name
             .as_deref()
@@ -210,10 +210,18 @@ async fn dispatch(
         {
             log::warn!("Could not record prompt chat: {error}");
         }
-        super::start(bot, q.anchor, &q.text, state, q.images).await
+        let _ = super::start(bot, q.anchor, &q.text, state, q.images).await?;
+        Ok(())
     } else {
         super::continue_reply(bot, q.anchor, &q.text, state, q.images).await
     }
+}
+
+const SIZE_ERROR: &str =
+    "Изображения не помещаются в 24 МиБ. Пришлите меньше изображений или отправьте их как фото.";
+
+pub(super) fn is_size_error(error: &anyhow::Error) -> bool {
+    error.to_string().contains(SIZE_ERROR)
 }
 
 #[tracing::instrument(target = "rustverse::ai", name = "download_images", skip_all, fields(count = ids.len()))]
@@ -225,7 +233,6 @@ pub(super) async fn download(
     let mut images = Vec::with_capacity(ids.len());
     let mut budget = *remaining;
     for id in ids {
-        const SIZE_ERROR: &str = "Изображения не помещаются в 24 МиБ. Пришлите меньше изображений или отправьте их как фото.";
         ensure!(budget > 0, SIZE_ERROR);
         let file = bot
             .get_file(id)

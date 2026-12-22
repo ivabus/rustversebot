@@ -1,3 +1,8 @@
+#let verbatim_digits(body) = {
+  show regex("\d{7,}"): it => it.text
+  body
+}
+
 #let season_dates(input) = {
   if input.end_time == "" {
     input.begin_time
