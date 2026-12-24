@@ -137,7 +137,7 @@ pub(super) async fn cmd_endgame(
             .await?;
         return Ok(());
     };
-    send_endgame_info(bot, chat_id, thread, endgame_type, &season, state).await
+    send_endgame_info(bot, chat_id, thread, endgame_type, &season, None, state).await
 }
 
 async fn send_endgame_info(
@@ -146,6 +146,7 @@ async fn send_endgame_info(
     thread: Option<ThreadId>,
     endgame_type: EndgameType,
     season: &IndexedSeason,
+    position: Option<&str>,
     state: &BotState,
 ) -> anyhow::Result<()> {
     let (begin, end) = season_dates(season);
@@ -154,6 +155,7 @@ async fn send_endgame_info(
         "endgame_season",
         &serde_json::json!({
             "endgame": endgame_display_name(endgame_type),
+            "position": position,
             "season_id": season.id,
             "begin": begin,
         }),
@@ -186,6 +188,72 @@ pub(crate) async fn render_season(
         }
     };
     Ok(cards.into_iter().map(InputFile::memory).collect())
+}
+
+fn next_endgame_season(
+    deadly_index: &HashMap<String, SeasonMeta>,
+    shiyu_index: &HashMap<String, SeasonMeta>,
+    now: DateTime<Utc>,
+) -> Option<(EndgameType, IndexedSeason)> {
+    [
+        (EndgameType::DeadlyAssault, deadly_index),
+        (EndgameType::ShiyuDefence, shiyu_index),
+    ]
+    .into_iter()
+    .filter_map(|(endgame_type, index)| {
+        let sort = endgame_index_sort(endgame_type);
+        let current =
+            select_indexed_season(index, endgame_type, sort, SeasonPosition::Current, now)?;
+        let next = select_indexed_season(index, endgame_type, sort, SeasonPosition::Next, now)?;
+        let expected_start = if next.is_preview {
+            current.ends_at.map(|end| {
+                if end.timestamp().rem_euclid(60) == 59 {
+                    end + chrono::Duration::seconds(1)
+                } else {
+                    end
+                }
+            })
+        } else {
+            Some(next.starts_at)
+        };
+        Some((endgame_type, next, expected_start))
+    })
+    .min_by_key(|(endgame_type, next, expected_start)| {
+        (
+            expected_start.is_none(),
+            *expected_start,
+            next.is_preview,
+            matches!(endgame_type, EndgameType::ShiyuDefence),
+        )
+    })
+    .map(|(endgame_type, next, _)| (endgame_type, next))
+}
+
+pub(super) async fn cmd_next_endgame(
+    bot: &Bot,
+    chat_id: ChatId,
+    thread: Option<ThreadId>,
+    state: &BotState,
+) -> anyhow::Result<()> {
+    let (deadly_index, shiyu_index) =
+        tokio::try_join!(state.nanoka.get_boss_seasons(), state.nanoka.get_seasons())?;
+    let Some((endgame_type, season)) = next_endgame_season(&deadly_index, &shiyu_index, Utc::now())
+    else {
+        BotTemplateSender::new(bot, &state.templates)
+            .send_to_thread(chat_id, thread, "endgame_next_unavailable", &())
+            .await?;
+        return Ok(());
+    };
+    send_endgame_info(
+        bot,
+        chat_id,
+        thread,
+        endgame_type,
+        &season,
+        Some(position_labels(SeasonPosition::Next).1),
+        state,
+    )
+    .await
 }
 
 pub(super) async fn cmd_endgame_pair(
@@ -326,7 +394,7 @@ pub(super) async fn handle_endgame_callback(
                 return Ok(());
             };
             bot.answer_callback_query(query.id).traced().await?;
-            send_endgame_info(bot, chat_id, thread, endgame_type, &season, state).await?;
+            send_endgame_info(bot, chat_id, thread, endgame_type, &season, None, state).await?;
         }
     }
     Ok(())
@@ -661,5 +729,156 @@ mod tests {
             ..live_preview
         };
         assert_eq!(endgame_status(false, &test_preview), "test");
+    }
+
+    #[test]
+    fn next_endgame_picks_whichever_mode_starts_sooner() {
+        let deadly = HashMap::from([
+            (
+                "69041".to_owned(),
+                season_meta(9, "2026-06-12 04:00:00", "2026-06-26 03:59:59"),
+            ),
+            (
+                "69042".to_owned(),
+                season_meta(9, "2026-06-26 04:00:00", "2026-07-10 03:59:59"),
+            ),
+            (
+                "69043".to_owned(),
+                season_meta(9, "2026-07-10 04:00:00", "2026-07-24 03:59:59"),
+            ),
+        ]);
+        let shiyu = HashMap::from([
+            (
+                "62051".to_owned(),
+                season_meta(1, "2026-06-05 04:00:00", "2026-06-19 03:59:59"),
+            ),
+            (
+                "62052".to_owned(),
+                season_meta(1, "2026-06-19 04:00:00", "2026-07-03 03:59:59"),
+            ),
+            (
+                "62053".to_owned(),
+                season_meta(1, "2026-07-03 04:00:00", "2026-07-17 03:59:59"),
+            ),
+        ]);
+
+        let before_shiyu = Utc.with_ymd_and_hms(2026, 6, 15, 0, 0, 0).unwrap();
+        let (mode, season) = next_endgame_season(&deadly, &shiyu, before_shiyu).unwrap();
+        assert_eq!((mode, season.id), (EndgameType::ShiyuDefence, 62052));
+
+        let before_deadly = Utc.with_ymd_and_hms(2026, 6, 20, 0, 0, 0).unwrap();
+        let (mode, season) = next_endgame_season(&deadly, &shiyu, before_deadly).unwrap();
+        assert_eq!((mode, season.id), (EndgameType::DeadlyAssault, 69042));
+    }
+
+    #[test]
+    fn next_endgame_orders_beta_previews_by_current_season_end() {
+        let deadly = HashMap::from([
+            (
+                "69041".to_owned(),
+                season_meta(9, "2026-07-17 04:00:00", "2026-07-29 03:59:59"),
+            ),
+            // Beta test begin is earlier than live seasons and must not win on its own.
+            (
+                "690421".to_owned(),
+                season_meta(9, "2026-06-10 04:00:00", "2026-08-19 03:59:59"),
+            ),
+        ]);
+        let shiyu_earlier = HashMap::from([
+            (
+                "62054".to_owned(),
+                season_meta(1, "2026-07-10 04:00:00", "2026-07-24 03:59:59"),
+            ),
+            (
+                "62055".to_owned(),
+                season_meta(1, "2026-07-24 04:00:00", "2026-08-07 03:59:59"),
+            ),
+            (
+                "62056".to_owned(),
+                season_meta(1, "2026-08-07 04:00:00", "2026-08-21 03:59:59"),
+            ),
+        ]);
+
+        // On July 20, Shiyu 62055 (July 24) starts before Deadly Assault 690421 (after July 29).
+        let july_20 = Utc.with_ymd_and_hms(2026, 7, 20, 0, 0, 0).unwrap();
+        let (mode, season) = next_endgame_season(&deadly, &shiyu_earlier, july_20).unwrap();
+        assert_eq!((mode, season.id), (EndgameType::ShiyuDefence, 62055));
+
+        // On July 25, Deadly Assault 690421 (after July 29) starts before Shiyu 62056 (Aug 7).
+        let july_25 = Utc.with_ymd_and_hms(2026, 7, 25, 0, 0, 0).unwrap();
+        let (mode, season) = next_endgame_season(&deadly, &shiyu_earlier, july_25).unwrap();
+        assert_eq!((mode, season.id), (EndgameType::DeadlyAssault, 690421));
+
+        // Same reset time: prefer confirmed live schedule over beta preview.
+        let shiyu_same_reset = HashMap::from([
+            (
+                "62054".to_owned(),
+                season_meta(1, "2026-07-15 04:00:00", "2026-07-29 03:59:59"),
+            ),
+            (
+                "62055".to_owned(),
+                season_meta(1, "2026-07-29 04:00:00", "2026-08-12 03:59:59"),
+            ),
+        ]);
+        let (mode, season) = next_endgame_season(&deadly, &shiyu_same_reset, july_25).unwrap();
+        assert_eq!((mode, season.id), (EndgameType::ShiyuDefence, 62055));
+    }
+
+    #[test]
+    fn next_endgame_works_when_only_one_mode_has_a_next_season() {
+        let deadly = HashMap::from([
+            (
+                "69041".to_owned(),
+                season_meta(9, "2026-07-17 04:00:00", "2026-07-29 03:59:59"),
+            ),
+            (
+                "69042".to_owned(),
+                season_meta(9, "2026-07-29 04:00:00", "2026-08-12 03:59:59"),
+            ),
+        ]);
+        let shiyu_no_next = HashMap::from([(
+            "62055".to_owned(),
+            season_meta(1, "2026-07-24 04:00:00", "2026-08-07 03:59:59"),
+        )]);
+        let now = Utc.with_ymd_and_hms(2026, 7, 25, 0, 0, 0).unwrap();
+
+        let (mode, season) = next_endgame_season(&deadly, &shiyu_no_next, now).unwrap();
+        assert_eq!((mode, season.id), (EndgameType::DeadlyAssault, 69042));
+        assert!(next_endgame_season(&HashMap::new(), &shiyu_no_next, now).is_none());
+    }
+
+    #[test]
+    fn endgame_season_caption_includes_optional_position() {
+        let templates = crate::templates::TemplateEngine::new().unwrap();
+        let next_caption = templates
+            .render(
+                "endgame_season",
+                &serde_json::json!({
+                    "endgame": "Shiyu Defense",
+                    "position": "Следующий сезон",
+                    "season_id": 62064,
+                    "begin": "2026-12-25",
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            next_caption.text,
+            "<b>Shiyu Defense</b> · Следующий сезон · <code>62064</code> · <b>2026-12-25</b>"
+        );
+        let plain_caption = templates
+            .render(
+                "endgame_season",
+                &serde_json::json!({
+                    "endgame": "Shiyu Defense",
+                    "position": serde_json::Value::Null,
+                    "season_id": 62064,
+                    "begin": "2026-12-25",
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            plain_caption.text,
+            "<b>Shiyu Defense</b> · <code>62064</code> · <b>2026-12-25</b>"
+        );
     }
 }

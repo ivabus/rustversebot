@@ -36,7 +36,7 @@ enum Command {
     /// Show ZZZ promo codes with redemption links.
     #[command(aliases = ["codes", "promo"], hide_aliases)]
     Promocodes,
-    /// Show the next pair of mode seasons.
+    /// Show the next mode season.
     Next,
     /// Show the current pair of mode seasons.
     Current,

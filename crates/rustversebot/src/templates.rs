@@ -134,6 +134,7 @@ const TEMPLATES: &[EmbeddedTemplate] = &[
     template!("endgame_choose_mode", "html"),
     template!("endgame_choose_season", "html"),
     template!("endgame_unavailable", "txt"),
+    template!("endgame_next_unavailable", "txt"),
     template!("endgame_pair_unavailable", "txt"),
     template!("endgame_pair", "html"),
     template!("endgame_season", "html"),

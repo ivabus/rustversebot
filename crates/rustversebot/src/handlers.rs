@@ -1,6 +1,7 @@
 pub(crate) mod seasons;
 use seasons::{
-    cmd_endgame, cmd_endgame_pair, cmd_status, handle_endgame_callback, parse_endgame_callback,
+    cmd_endgame, cmd_endgame_pair, cmd_next_endgame, cmd_status, handle_endgame_callback,
+    parse_endgame_callback,
 };
 
 use crate::season_time::{EUROPE_SERVER, display_wall_time};
@@ -51,9 +52,7 @@ pub async fn command_handler(
         Command::Unregister(uid) => cmd_unregister(&bot, chat_id, thread, &uid, &state).await,
         Command::Status => cmd_status(&bot, chat_id, thread, &state).await,
         Command::Promocodes => cmd_promocodes(&bot, chat_id, thread, &state).await,
-        Command::Next => {
-            cmd_endgame_pair(&bot, chat_id, thread, SeasonPosition::Next, &state).await
-        }
+        Command::Next => cmd_next_endgame(&bot, chat_id, thread, &state).await,
         Command::Current => {
             cmd_endgame_pair(&bot, chat_id, thread, SeasonPosition::Current, &state).await
         }
